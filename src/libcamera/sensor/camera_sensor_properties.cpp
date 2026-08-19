@@ -390,6 +390,16 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
 				.hblankDelay = 2
 			},
 		} },
+		{ "imx712", {
+			.unitCellSize = { 1120, 1120 },
+			.testPatternModes = {},
+			/*
+			 * The sensor delays have not been measured on this
+			 * part; leaving them at zero keeps the CameraSensor
+			 * warning that unverified defaults are in use.
+			 */
+			.sensorDelays = { },
+		} },
 		{ "imx708", {
 			.unitCellSize = { 1400, 1400 },
 			.testPatternModes = {
