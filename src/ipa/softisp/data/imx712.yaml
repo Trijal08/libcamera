@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: CC0-1.0
+#
+# Software ISP tuning for the Sony IMX712, as calibrated by the
+# vendor of the device it was recovered from (Google Pixel 9a, ultrawide).
+#
+# blackLevel  is the sensor's measured black level, 64.0 in 10-bit units,
+#             flat across analogue gain, scaled to the 16 bits libcamera
+#             expresses it in.
+# colourGains is the calibrated illuminant locus: the reciprocals of the
+#             raw R/G and B/G a neutral surface produces under each
+#             illuminant.  Only the calibrated range is listed; the
+#             vendor's table clamps at either end are not measurements.
+# ccms        are the vendor's sRGB colour correction matrices.  They are
+#             indexed by scene brightness as well as by colour
+#             temperature; these are the brightest set that covers every
+#             illuminant, so no light falls through to a set tuned for a
+#             different exposure level.
+#
+# There is no lens shading here because the software ISP has no shading
+# stage, and no tone curve because its gamma is a scalar.  This sensor
+# vignettes to 0.16 of centre response at the corners, so an image from it
+# is uncorrected for that.
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+      colourGains:
+        - ct: 2300
+          gains: [ 0.9890, 3.3430 ]
+        - ct: 2800
+          gains: [ 1.2467, 2.7321 ]
+        - ct: 3800
+          gains: [ 1.6706, 2.3054 ]
+        - ct: 5000
+          gains: [ 1.9631, 1.7629 ]
+        - ct: 6500
+          gains: [ 2.2787, 1.4489 ]
+        - ct: 7500
+          gains: [ 2.4194, 1.3493 ]
+  - Ccm:
+      ccms:
+        - ct: 2050
+          ccm: [ 1.8178, -0.3867, -0.4311,
+                 -0.3634, 1.5202, -0.1568,
+                 -0.2356, -0.8870, 2.1226 ]
+          offsets: [ 0, 0, 0 ]
+        - ct: 3050
+          ccm: [ 1.6339, -0.4580, -0.1759,
+                 -0.2966, 1.4859, -0.1893,
+                 -0.0926, -0.7509, 1.8435 ]
+          offsets: [ 0, 0, 0 ]
+        - ct: 4100
+          ccm: [ 1.5127, -0.2148, -0.2979,
+                 -0.2086, 1.3425, -0.1339,
+                 0.0277, -0.7981, 1.7704 ]
+          offsets: [ 0, 0, 0 ]
+        - ct: 5200
+          ccm: [ 1.7142, -0.7561, 0.0419,
+                 -0.1988, 1.2403, -0.0415,
+                 0.0300, -0.7774, 1.7474 ]
+          offsets: [ 0, 0, 0 ]
+        - ct: 10350
+          ccm: [ 1.7142, -0.7561, 0.0419,
+                 -0.1988, 1.2403, -0.0415,
+                 0.0300, -0.7774, 1.7474 ]
+          offsets: [ 0, 0, 0 ]
+  - Adjust:
+  - Agc:
+...
