@@ -690,6 +690,21 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("imx678", CameraSensorHelperImx678)
 
+class CameraSensorHelperImx712 : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperImx712()
+	{
+		/*
+		 * From the vendor calibration: black level 64.02 in 10-bit
+		 * units, flat across analogue gain.
+		 */
+		blackLevel_ = 4097;
+		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("imx712", CameraSensorHelperImx712)
+
 class CameraSensorHelperImx708 : public CameraSensorHelper
 {
 public:
