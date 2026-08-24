@@ -394,11 +394,22 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
 			.unitCellSize = { 1120, 1120 },
 			.testPatternModes = {},
 			/*
-			 * The sensor delays have not been measured on this
-			 * part; leaving them at zero keeps the CameraSensor
-			 * warning that unverified defaults are in use.
+			 * Measured on a Pixel 9a, by writing a control at a
+			 * known frame start and finding the first frame that
+			 * carries it. Analogue gain is two frames like
+			 * exposure, not one: both were stepped in both
+			 * directions and the frame that changed was the same
+			 * one every time. Horizontal blanking is read-only on
+			 * this sensor, so its delay is unobservable and never
+			 * exercised; it is given the same value as vertical
+			 * blanking, which is the same class of register.
 			 */
-			.sensorDelays = { },
+			.sensorDelays = {
+				.exposureDelay = 2,
+				.gainDelay = 2,
+				.vblankDelay = 2,
+				.hblankDelay = 2
+			},
 		} },
 		{ "imx708", {
 			.unitCellSize = { 1400, 1400 },
