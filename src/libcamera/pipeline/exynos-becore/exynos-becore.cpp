@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include <linux/media-bus-format.h>
@@ -53,6 +54,7 @@
 
 #include "libcamera/internal/camera.h"
 #include "libcamera/internal/camera_sensor.h"
+#include "libcamera/internal/delayed_controls.h"
 #include "libcamera/internal/device_enumerator.h"
 #include "libcamera/internal/framebuffer.h"
 #include "libcamera/internal/media_device.h"
@@ -90,9 +92,14 @@ public:
 	int loadIPA();
 	int allocateParamsBuffers(unsigned int count);
 	void freeParamsBuffers();
+	int allocateStatsBuffers(unsigned int count);
+	void freeStatsBuffers();
 	void imageBufferReady(FrameBuffer *buffer);
 	void paramsBufferReady(FrameBuffer *buffer);
 	void paramsComputed(unsigned int frame, unsigned int bytesused);
+	void statsBufferReady(FrameBuffer *buffer);
+	void frameStart(uint32_t sequence) { lastFrameStart_ = sequence; }
+	void setSensorControls(const ControlList &controls);
 
 	/*
 	 * The one size the back end produces. The processed node reports its
@@ -118,6 +125,8 @@ public:
 	std::unique_ptr<V4L2VideoDevice> output_;
 	std::unique_ptr<V4L2VideoDevice> raw_;
 	std::unique_ptr<V4L2VideoDevice> params_;
+	std::unique_ptr<V4L2VideoDevice> stats_;
+	std::unique_ptr<DelayedControls> delayedCtrls_;
 	Stream stream_;
 	Stream rawStream_;
 	bool rawActive_ = false;
@@ -125,6 +134,9 @@ public:
 	std::unique_ptr<ipa::exynos_becore::IPAProxyExynosBECore> ipa_;
 	std::vector<std::unique_ptr<FrameBuffer>> paramsBuffers_;
 	std::vector<FrameBuffer *> availableParams_;
+	std::vector<std::unique_ptr<FrameBuffer>> statsBuffers_;
+	static constexpr unsigned int statsCookieBase = 64;
+	uint32_t lastFrameStart_ = 0;
 
 	/*
 	 * One entry per request in flight, keyed by the frame number the IPA is
@@ -226,6 +238,30 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 
 	params_->bufferReady.connect(this, &ExynosBECoreCameraData::paramsBufferReady);
 
+	stats_ = V4L2VideoDevice::fromEntityName(media_.get(), kStatsName);
+	if (!stats_ || stats_->open())
+		return -ENODEV;
+
+	stats_->bufferReady.connect(this, &ExynosBECoreCameraData::statsBufferReady);
+
+	/*
+	 * The measured control delays: two frames for exposure, both gains and
+	 * vertical blanking. Analogue gain is two rather than the one libcamera
+	 * ordinarily assumes, which is the whole reason they were measured --
+	 * a handler that took the default would attribute the wrong gain to a
+	 * frame on every step of an AGC.
+	 */
+	std::unordered_map<uint32_t, DelayedControls::ControlParams> delays = {
+		{ V4L2_CID_ANALOGUE_GAIN, { 2, false } },
+		{ V4L2_CID_EXPOSURE, { 2, false } },
+		{ V4L2_CID_VBLANK, { 2, false } },
+	};
+	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(),
+							  delays);
+	receiver_->frameStart.connect(delayedCtrls_.get(),
+				      &DelayedControls::applyControls);
+	receiver_->frameStart.connect(this, &ExynosBECoreCameraData::frameStart);
+
 	/*
 	 * Take both sizes from the nodes themselves. A driver that grew a
 	 * settable output raster would report a range on the processed one, and
@@ -273,6 +309,7 @@ int ExynosBECoreCameraData::loadIPA()
 		return -ENOENT;
 
 	ipa_->paramsComputed.connect(this, &ExynosBECoreCameraData::paramsComputed);
+	ipa_->setSensorControls.connect(this, &ExynosBECoreCameraData::setSensorControls);
 
 	return ipa_->init(IPASettings{ "", sensor_->model() });
 }
@@ -310,6 +347,39 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 void ExynosBECoreCameraData::paramsBufferReady(FrameBuffer *buffer)
 {
 	availableParams_.push_back(buffer);
+}
+
+/*
+ * A frame's statistics, handed to the IPA with the sensor controls that were
+ * in force when it was metered rather than the ones in force now: the
+ * statistics are two frames behind the last write, so a step taken against
+ * what is set today would be a step taken twice.
+ */
+void ExynosBECoreCameraData::statsBufferReady(FrameBuffer *buffer)
+{
+	if (buffer->metadata().status == FrameMetadata::FrameCancelled)
+		return;
+
+	/*
+	 * The buffer's own sequence counts *this node's buffers*, not sensor
+	 * frames -- the frame it was metered from is named inside the payload,
+	 * which only the IPA reads. So the controls handed over are the ones in
+	 * force at the most recent frame start rather than at that frame
+	 * exactly. The AGC is damped and two frames of slack cost it nothing;
+	 * the exact pairing wants the front-end frame number carried on the
+	 * buffer, which is an open item on the kernel side.
+	 */
+	ipa_->processStats(buffer->metadata().sequence, buffer->cookie(),
+			   delayedCtrls_->get(lastFrameStart_));
+
+	stats_->queueBuffer(buffer);
+}
+
+void ExynosBECoreCameraData::setSensorControls(const ControlList &controls)
+{
+	ControlList sensorControls = controls;
+
+	delayedCtrls_->push(sensorControls);
 }
 
 void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
@@ -524,6 +594,32 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 
 	cfg.setStream(data->activeStream());
 
+	if (!data->rawActive_) {
+		ipa::exynos_becore::IPAConfigInfo ipaConfig{};
+
+		ret = data->sensor_->sensorInfo(&ipaConfig.sensorInfo);
+		if (ret)
+			return ret;
+
+		ipaConfig.sensorControls = data->sensor_->controls();
+
+		ret = data->ipa_->configure(ipaConfig);
+		if (ret)
+			return ret;
+
+		V4L2DeviceFormat statsFormat;
+		statsFormat.fourcc = V4L2PixelFormat(V4L2_META_FMT_ISPFE_STATS);
+		ret = data->stats_->setFormat(&statsFormat);
+		if (ret)
+			return ret;
+
+		V4L2DeviceFormat paramsFormat;
+		paramsFormat.fourcc = V4L2PixelFormat(V4L2_META_FMT_BECORE_PARAMS);
+		ret = data->params_->setFormat(&paramsFormat);
+		if (ret)
+			return ret;
+	}
+
 	LOG(ExynosBECore, Info)
 		<< "Configured the " << (data->rawActive_ ? "raw" : "processed")
 		<< " path at " << cfg.toString();
@@ -567,20 +663,45 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 			return ret;
 		}
 
-		ret = data->ipa_->start();
+		ret = data->allocateStatsBuffers(count);
 		if (ret) {
 			data->freeParamsBuffers();
 			dev->releaseBuffers();
 			return ret;
 		}
 
-		ret = data->params_->streamOn();
+		ret = data->ipa_->start();
 		if (ret) {
-			data->ipa_->stop();
+			data->freeStatsBuffers();
 			data->freeParamsBuffers();
 			dev->releaseBuffers();
 			return ret;
 		}
+
+		data->delayedCtrls_->reset();
+		data->receiver_->setFrameStartEnabled(true);
+
+		ret = data->params_->streamOn();
+		if (!ret)
+			ret = data->stats_->streamOn();
+		if (ret) {
+			data->receiver_->setFrameStartEnabled(false);
+			data->params_->streamOff();
+			data->ipa_->stop();
+			data->freeStatsBuffers();
+			data->freeParamsBuffers();
+			dev->releaseBuffers();
+			return ret;
+		}
+
+		/*
+		 * The statistics node has no request of its own: its buffers go
+		 * round on their own, queued here and re-queued as they come
+		 * back, because a frame produces statistics whether or not
+		 * anything asked for them.
+		 */
+		for (const std::unique_ptr<FrameBuffer> &buffer : data->statsBuffers_)
+			data->stats_->queueBuffer(buffer.get());
 	}
 
 	ret = dev->streamOn();
@@ -605,8 +726,11 @@ void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 	dev->streamOff();
 
 	if (!data->rawActive_) {
+		data->stats_->streamOff();
 		data->params_->streamOff();
+		data->receiver_->setFrameStartEnabled(false);
 		data->ipa_->stop();
+		data->freeStatsBuffers();
 		data->freeParamsBuffers();
 	}
 
@@ -669,6 +793,45 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
 	ipa_->mapBuffers(ipaBuffers, false);
 
 	return 0;
+}
+
+int ExynosBECoreCameraData::allocateStatsBuffers(unsigned int count)
+{
+	int ret = stats_->allocateBuffers(count, &statsBuffers_);
+	if (ret < 0)
+		return ret;
+
+	std::vector<IPABuffer> ipaBuffers;
+	for (auto [i, buffer] : utils::enumerate(statsBuffers_)) {
+		Span<const FrameBuffer::Plane> planes = buffer->planes();
+
+		/* Distinct from the parameters buffers', which start at zero. */
+		buffer->setCookie(i + statsCookieBase);
+		ipaBuffers.emplace_back(buffer->cookie(),
+					std::vector<FrameBuffer::Plane>{
+						planes.begin(), planes.end() });
+	}
+
+	ipa_->mapBuffers(ipaBuffers, true);
+
+	return 0;
+}
+
+void ExynosBECoreCameraData::freeStatsBuffers()
+{
+	std::vector<IPABuffer> ipaBuffers;
+	for (const std::unique_ptr<FrameBuffer> &buffer : statsBuffers_) {
+		Span<const FrameBuffer::Plane> planes = buffer->planes();
+
+		ipaBuffers.emplace_back(buffer->cookie(),
+					std::vector<FrameBuffer::Plane>{
+						planes.begin(), planes.end() });
+	}
+
+	ipa_->unmapBuffers(ipaBuffers);
+
+	statsBuffers_.clear();
+	stats_->releaseBuffers();
 }
 
 void ExynosBECoreCameraData::freeParamsBuffers()
