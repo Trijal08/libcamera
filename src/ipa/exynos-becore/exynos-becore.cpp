@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <map>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,8 @@
 #include <vector>
 
 #include <linux/media/samsung/exynos-becore-config.h>
+#include <linux/media/samsung/exynos-ispfe-config.h>
+#include <linux/v4l2-controls.h>
 
 #include <libcamera/base/file.h>
 #include <libcamera/base/log.h>
@@ -56,6 +59,8 @@
 #include <libcamera/ipa/ipa_module_info.h>
 
 #include "libcamera/internal/mapped_framebuffer.h"
+
+#include <libipa/camera_sensor_helper.h>
 
 #include "params.h"
 
@@ -175,14 +180,52 @@ public:
 	void unmapBuffers(const std::vector<IPABuffer> &buffers) override;
 
 	void fillParams(uint32_t request, uint32_t bufferId) override;
+	void processStats(uint32_t request, uint32_t bufferId,
+			  const ControlList &sensorControls) override;
 
 private:
+	void updateExposure(const exynos_ispfe_stats_ae &ae,
+			    const ControlList &sensorControls);
+	void estimateWhiteBalance(const exynos_ispfe_stats_awb &awb);
+
 	std::map<unsigned int, MappedFrameBuffer> buffers_;
 	Matrix matrix_ = kIdentity;
+
+	/*
+	 * The sensor's own control map, kept because a ControlList sent back to
+	 * it has to be built over *its* ids: a list built over libcamera's
+	 * control ids and filled with V4L2 CIDs asserts on the first read.
+	 */
+	ControlInfoMap sensorControls_;
+
+	/*
+	 * The sensor's gain law, which is what turns a gain into the code the
+	 * control takes. Without it an AGC multiplies a *code* by a ratio, and
+	 * on this sensor that is not gain at all -- code 1 times 1.25 is code
+	 * 1, so the loop cannot leave the bottom of the range.
+	 */
+	std::unique_ptr<CameraSensorHelper> camHelper_;
+
+	/* What the sensor will accept, read from its own control ranges. */
+	int32_t exposureMin_ = 1;
+	int32_t exposureMax_ = 1;
+	int32_t gainMin_ = 0;
+	int32_t gainMax_ = 0;
+
+	int32_t exposure_ = 0;
+	int32_t gain_ = 0;
+	bool haveExposure_ = false;
 };
 
-int IPAExynosBECore::init([[maybe_unused]] const IPASettings &settings)
+int IPAExynosBECore::init(const IPASettings &settings)
 {
+	camHelper_ = CameraSensorHelperFactoryBase::create(settings.sensorModel);
+	if (!camHelper_) {
+		LOG(IPAExynosBECore, Error)
+			<< "No gain law for sensor " << settings.sensorModel;
+		return -ENODEV;
+	}
+
 	matrix_ = selectMatrix();
 
 	LOG(IPAExynosBECore, Info)
@@ -203,9 +246,247 @@ void IPAExynosBECore::stop()
 {
 }
 
-int IPAExynosBECore::configure([[maybe_unused]] const IPAConfigInfo &configInfo)
+int IPAExynosBECore::configure(const IPAConfigInfo &configInfo)
 {
+	const ControlInfoMap &controls = configInfo.sensorControls;
+
+	sensorControls_ = controls;
+
+	auto exposure = controls.find(V4L2_CID_EXPOSURE);
+	auto gain = controls.find(V4L2_CID_ANALOGUE_GAIN);
+	if (exposure == controls.end() || gain == controls.end()) {
+		LOG(IPAExynosBECore, Error)
+			<< "The sensor has no exposure or gain control";
+		return -EINVAL;
+	}
+
+	exposureMin_ = exposure->second.min().get<int32_t>();
+	exposureMax_ = exposure->second.max().get<int32_t>();
+	gainMin_ = gain->second.min().get<int32_t>();
+	gainMax_ = gain->second.max().get<int32_t>();
+
+	exposure_ = exposure->second.def().get<int32_t>();
+	gain_ = gain->second.def().get<int32_t>();
+	haveExposure_ = false;
+
+	LOG(IPAExynosBECore, Info)
+		<< "Exposure " << exposureMin_ << ".." << exposureMax_
+		<< ", analogue gain " << gainMin_ << ".." << gainMax_;
+
 	return 0;
+}
+
+/*
+ * Mean relative luminance over the exposure grid, and a proportional step
+ * towards a target. Deliberately the simplest thing that closes the loop:
+ * libipa's AgcMeanLuminance is what this should become, and it wants a tuning
+ * file with constraint and exposure modes that nothing has measured yet.
+ *
+ * The grid is metered after lens shading correction and excludes dark and
+ * saturated samples from its sums rather than clamping them in, so a region's
+ * mean is sum over usable_count and regions that saw nothing usable drop out
+ * on their own.
+ */
+void IPAExynosBECore::updateExposure(const exynos_ispfe_stats_ae &ae,
+				     const ControlList &sensorControls)
+{
+	constexpr double kDamping = 0.35;
+	static const bool off = getenv("EXYNOS_BECORE_AGC_OFF");
+	static const double kTarget =
+		getenv("EXYNOS_BECORE_AGC_TARGET")
+			? atof(getenv("EXYNOS_BECORE_AGC_TARGET")) : 0.34;
+	/*
+	 * **Inferred, not established.** The sensor reads out ten bits, and LMP
+	 * meters after its Q12 white balance gains and lens shading, so a
+	 * region mean is not a sample value: an exposure sweep on a fixed scene
+	 * gives 3272 units at 800 lines, 5561 at 1600 and 8509 at the sensor's
+	 * maximum of 3198, which is linear until it starts compressing and puts
+	 * full scale somewhere above 8509. Fourteen bits fits, and it makes a
+	 * correctly exposed scene land at 0.34, which is where an AGC target
+	 * belongs. Both are overridable while that remains a reading rather
+	 * than a fact.
+	 */
+	static const double kMax =
+		getenv("EXYNOS_BECORE_AGC_MAX")
+			? atof(getenv("EXYNOS_BECORE_AGC_MAX")) : 16383.0;
+
+	/*
+	 * Per channel over the whole grid rather than per region: this grid
+	 * counts per colour, and a region where a channel saw nothing usable
+	 * contributes to neither sum nor count. Accumulating per region and
+	 * dividing by a count of *contributions* looks equivalent and is not --
+	 * when a dark frame leaves only a handful of regions with any usable
+	 * samples at all, the weights no longer add to one and the answer runs
+	 * away by orders of magnitude, which is exactly what it did.
+	 */
+	uint64_t sums[4] = {};
+	uint64_t counts[4] = {};
+
+	unsigned int rows = std::min<unsigned int>(ae.header.rows,
+						   EXYNOS_ISPFE_STATS_ROWS);
+	unsigned int columns = std::min<unsigned int>(ae.header.columns,
+						      EXYNOS_ISPFE_STATS_COLUMNS);
+
+	for (unsigned int row = 0; row < rows; row++) {
+		for (unsigned int col = 0; col < columns; col++) {
+			const exynos_ispfe_stats_ae_region &region =
+				ae.regions[row * EXYNOS_ISPFE_STATS_COLUMNS + col];
+
+			for (unsigned int c = 0; c < 4; c++) {
+				sums[c] += region.sum[c];
+				counts[c] += region.usable_count[c];
+			}
+		}
+	}
+
+	/* Rec.601 over the four Bayer sites, the two greens averaged. */
+	static constexpr double kWeights[4] = {
+		0.299, 0.587 / 2, 0.587 / 2, 0.114
+	};
+
+	double total = 0.0;
+	double weight = 0.0;
+
+	for (unsigned int c = 0; c < 4; c++) {
+		if (!counts[c])
+			continue;
+
+		total += kWeights[c] * static_cast<double>(sums[c]) / counts[c];
+		weight += kWeights[c];
+	}
+
+	if (weight <= 0.0)
+		return;
+
+	double luma = total / weight / kMax;
+	LOG(IPAExynosBECore, Debug)
+		<< "Grid mean " << (total / weight) << " units";
+	if (off)
+		return;
+	if (luma <= 0.0)
+		luma = 1.0 / kMax;
+
+	/*
+	 * Where the sensor actually is, rather than where this last asked it to
+	 * be: the controls come back from the frame the statistics were metered
+	 * from, so a step is taken against what produced them.
+	 */
+	if (sensorControls.contains(V4L2_CID_EXPOSURE))
+		exposure_ = sensorControls.get(V4L2_CID_EXPOSURE).get<int32_t>();
+	if (sensorControls.contains(V4L2_CID_ANALOGUE_GAIN))
+		gain_ = sensorControls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
+
+	double want = kTarget / luma;
+	want = 1.0 + (want - 1.0) * kDamping;
+
+	/*
+	 * Exposure first and gain second, which is the ordinary preference:
+	 * time costs motion blur and gain costs noise, and a still scene would
+	 * rather have the blur. Gain only moves once exposure is against a
+	 * limit, and it moves in *gain* rather than in the code that carries
+	 * it -- the sensor helper is the conversion.
+	 */
+	double gain = camHelper_->gain(gain_);
+	double exposure = exposure_ * want;
+
+	if (exposure > exposureMax_) {
+		gain *= exposure / exposureMax_;
+		exposure = exposureMax_;
+	} else if (exposure < exposureMin_) {
+		gain *= exposure / exposureMin_;
+		exposure = exposureMin_;
+	}
+
+	exposure_ = std::clamp<int32_t>(std::lround(exposure), exposureMin_,
+					exposureMax_);
+	gain_ = std::clamp<int32_t>(camHelper_->gainCode(gain), gainMin_,
+				    gainMax_);
+
+	ControlList step(sensorControls_);
+	step.set(V4L2_CID_EXPOSURE, exposure_);
+	step.set(V4L2_CID_ANALOGUE_GAIN, gain_);
+	setSensorControls.emit(step);
+
+	LOG(IPAExynosBECore, Debug)
+		<< "Luma " << luma << " -> exposure " << exposure_
+		<< " gain " << camHelper_->gain(gain_) << "x (code " << gain_
+		<< ")";
+}
+
+/*
+ * Grey world over the white balance grid, reported and not applied. **Nothing
+ * consumes it yet**: the gains that balance this picture are LMP's, in the
+ * front end, and they are compiled-in constants taken from the vendor's
+ * captured program rather than anything userspace can set. The back end's
+ * RED_BALANCE and BLUE_BALANCE controls are not them -- they are the gains the
+ * Bayer denoiser's noise factors are multiplied by -- and the colour matrix
+ * cannot stand in, because its rows are required to sum to one exactly so that
+ * it preserves neutrals.
+ *
+ * So this computes the estimate and logs it. When the front end grows a way to
+ * set its gains, this is the value to send.
+ */
+void IPAExynosBECore::estimateWhiteBalance(const exynos_ispfe_stats_awb &awb)
+{
+	double sums[4] = {};
+
+	for (unsigned int row = 0; row < awb.header.rows; row++) {
+		for (unsigned int col = 0; col < awb.header.columns; col++) {
+			const exynos_ispfe_stats_awb_region &region =
+				awb.regions[row * EXYNOS_ISPFE_STATS_COLUMNS + col];
+
+			if (!region.usable_count)
+				continue;
+
+			for (unsigned int c = 0; c < 4; c++)
+				sums[c] += static_cast<double>(region.sum[c]) /
+					   region.usable_count;
+		}
+	}
+
+	double green = (sums[1] + sums[2]) / 2;
+	if (green <= 0.0 || sums[0] <= 0.0 || sums[3] <= 0.0)
+		return;
+
+	LOG(IPAExynosBECore, Debug)
+		<< "Grey world would ask for red " << green / sums[0]
+		<< " blue " << green / sums[3]
+		<< " (the front end's are fixed at 2.07 and 1.67)";
+}
+
+void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
+				   const ControlList &sensorControls)
+{
+	auto it = buffers_.find(bufferId);
+	if (it == buffers_.end()) {
+		LOG(IPAExynosBECore, Error)
+			<< "Statistics buffer " << bufferId << " is not mapped";
+		return;
+	}
+
+	Span<uint8_t> data = it->second.planes()[0];
+	if (data.size() < sizeof(exynos_ispfe_stats_buffer)) {
+		LOG(IPAExynosBECore, Error)
+			<< "Statistics buffer is " << data.size() << " bytes";
+		return;
+	}
+
+	const exynos_ispfe_stats_buffer *stats =
+		reinterpret_cast<const exynos_ispfe_stats_buffer *>(data.data());
+
+	/*
+	 * A buffer with no measurement flags carries no result, and which of
+	 * the two reasons applies is in frame_sequence -- zero means nothing
+	 * was capturing when it was queued. Either way there is nothing to
+	 * meter, and stepping the exposure on it would be stepping on noise.
+	 */
+	if (stats->stats_type & EXYNOS_ISPFE_STATS_AE)
+		updateExposure(stats->ae, sensorControls);
+
+	if (stats->stats_type & EXYNOS_ISPFE_STATS_AWB)
+		estimateWhiteBalance(stats->awb);
+
+	(void)request;
 }
 
 void IPAExynosBECore::mapBuffers(const std::vector<IPABuffer> &buffers,
