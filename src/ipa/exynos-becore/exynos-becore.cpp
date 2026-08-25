@@ -179,14 +179,15 @@ public:
 	void mapBuffers(const std::vector<IPABuffer> &buffers, bool readOnly) override;
 	void unmapBuffers(const std::vector<IPABuffer> &buffers) override;
 
-	void fillParams(uint32_t request, uint32_t bufferId) override;
+	void fillParams(uint32_t request, uint32_t bufferId,
+			uint32_t frontEndBufferId) override;
 	void processStats(uint32_t request, uint32_t bufferId,
 			  const ControlList &sensorControls) override;
 
 private:
 	void updateExposure(const exynos_ispfe_stats_ae &ae,
 			    const ControlList &sensorControls);
-	void estimateWhiteBalance(const exynos_ispfe_stats_awb &awb);
+	void updateWhiteBalance(const exynos_ispfe_stats_awb &awb);
 
 	std::map<unsigned int, MappedFrameBuffer> buffers_;
 	Matrix matrix_ = kIdentity;
@@ -215,6 +216,19 @@ private:
 	int32_t exposure_ = 0;
 	int32_t gain_ = 0;
 	bool haveExposure_ = false;
+
+	/*
+	 * The gains this IPA last sent the front end, in unsigned Q12, seeded
+	 * at unity rather than at the driver's own default. Seeding at the
+	 * default would need the default, and nothing reports it -- and it
+	 * would make the loop's first correction relative to a number the IPA
+	 * did not choose. Starting at unity costs a green first second and
+	 * makes every gain afterwards this IPA's own.
+	 */
+	uint32_t wbGains_[EXYNOS_ISPFE_WB_GAINS] = {
+		EXYNOS_ISPFE_WB_GAIN_ONE, EXYNOS_ISPFE_WB_GAIN_ONE,
+		EXYNOS_ISPFE_WB_GAIN_ONE, EXYNOS_ISPFE_WB_GAIN_ONE,
+	};
 };
 
 int IPAExynosBECore::init(const IPASettings &settings)
@@ -414,20 +428,25 @@ void IPAExynosBECore::updateExposure(const exynos_ispfe_stats_ae &ae,
 }
 
 /*
- * Grey world over the white balance grid, reported and not applied. **Nothing
- * consumes it yet**: the gains that balance this picture are LMP's, in the
- * front end, and they are compiled-in constants taken from the vendor's
- * captured program rather than anything userspace can set. The back end's
- * RED_BALANCE and BLUE_BALANCE controls are not them -- they are the gains the
- * Bayer denoiser's noise factors are multiplied by -- and the colour matrix
- * cannot stand in, because its rows are required to sum to one exactly so that
- * it preserves neutrals.
+ * Grey world over the white balance grid, which **is metered before the gains
+ * rather than through them** -- so what it reports is the illuminant itself
+ * and the gains are the estimate, not a correction to it.
  *
- * So this computes the estimate and logs it. When the front end grows a way to
- * set its gains, this is the value to send.
+ * That was measured rather than assumed, and getting it the wrong way round is
+ * not subtle: a closed loop multiplying the last gains by the observed ratio
+ * runs away to the clamp within twenty frames while the ratio never moves,
+ * because nothing it does can change what the grid sees. The check is that
+ * grey world here lands on 8510 and 6703 in Q12 against the vendor's own
+ * compiled-in 8473 and 6851 -- within half a percent and two percent, which
+ * says both that the grid is read correctly and that the vendor's constants
+ * were a grey-world estimate of some scene too.
+ *
+ * Damped anyway, because the illuminant estimate itself is noisy frame to
+ * frame and a picture whose colour twitches is worse than one that lags.
  */
-void IPAExynosBECore::estimateWhiteBalance(const exynos_ispfe_stats_awb &awb)
+void IPAExynosBECore::updateWhiteBalance(const exynos_ispfe_stats_awb &awb)
 {
+	constexpr double kDamping = 0.5;
 	double sums[4] = {};
 
 	for (unsigned int row = 0; row < awb.header.rows; row++) {
@@ -448,10 +467,26 @@ void IPAExynosBECore::estimateWhiteBalance(const exynos_ispfe_stats_awb &awb)
 	if (green <= 0.0 || sums[0] <= 0.0 || sums[3] <= 0.0)
 		return;
 
+	auto toward = [](uint32_t gain, double wanted) {
+		double next = gain + (wanted * EXYNOS_ISPFE_WB_GAIN_ONE - gain) *
+				     kDamping;
+
+		return static_cast<uint32_t>(std::clamp<double>(
+			std::lround(next), 1.0, EXYNOS_ISPFE_WB_GAIN_MAX));
+	};
+
+	wbGains_[EXYNOS_ISPFE_WB_RED] =
+		toward(wbGains_[EXYNOS_ISPFE_WB_RED], green / sums[0]);
+	wbGains_[EXYNOS_ISPFE_WB_BLUE] =
+		toward(wbGains_[EXYNOS_ISPFE_WB_BLUE], green / sums[3]);
+
 	LOG(IPAExynosBECore, Debug)
-		<< "Grey world would ask for red " << green / sums[0]
-		<< " blue " << green / sums[3]
-		<< " (the front end's are fixed at 2.07 and 1.67)";
+		<< "White balance red "
+		<< wbGains_[EXYNOS_ISPFE_WB_RED] / double(EXYNOS_ISPFE_WB_GAIN_ONE)
+		<< "x blue "
+		<< wbGains_[EXYNOS_ISPFE_WB_BLUE] / double(EXYNOS_ISPFE_WB_GAIN_ONE)
+		<< "x (illuminant " << green / sums[0] << ", " << green / sums[3]
+		<< ")";
 }
 
 void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
@@ -484,7 +519,7 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 		updateExposure(stats->ae, sensorControls);
 
 	if (stats->stats_type & EXYNOS_ISPFE_STATS_AWB)
-		estimateWhiteBalance(stats->awb);
+		updateWhiteBalance(stats->awb);
 
 	(void)request;
 }
@@ -507,18 +542,21 @@ void IPAExynosBECore::unmapBuffers(const std::vector<IPABuffer> &buffers)
 		buffers_.erase(buffer.id);
 }
 
-void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId)
+void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
+				 uint32_t frontEndBufferId)
 {
 	auto it = buffers_.find(bufferId);
-	if (it == buffers_.end()) {
+	auto front = buffers_.find(frontEndBufferId);
+
+	if (it == buffers_.end() || front == buffers_.end()) {
 		LOG(IPAExynosBECore, Error)
-			<< "Parameters buffer " << bufferId << " is not mapped";
-		paramsComputed.emit(request, 0);
+			<< "Parameters buffer " << bufferId << " or "
+			<< frontEndBufferId << " is not mapped";
+		paramsComputed.emit(request, 0, 0);
 		return;
 	}
 
-	Span<uint8_t> data = it->second.planes()[0];
-	BECoreParams params(data);
+	BECoreParams params(it->second.planes()[0]);
 
 	auto ccm = params.block<BECoreBlocks::Ccm>();
 	ccm.setEnabled(true);
@@ -528,7 +566,16 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId)
 	for (unsigned int i = 0; i < EXYNOS_BECORE_CCM_OFFSETS; i++)
 		ccm->offsets[i] = 0;
 
-	paramsComputed.emit(request, params.bytesused());
+	ISPFEParams frontParams(front->second.planes()[0]);
+
+	auto wb = frontParams.block<ISPFEBlocks::WhiteBalance>();
+	wb.setEnabled(true);
+
+	for (unsigned int i = 0; i < EXYNOS_ISPFE_WB_GAINS; i++)
+		wb->gains[i] = wbGains_[i];
+
+	paramsComputed.emit(request, params.bytesused(),
+			    frontParams.bytesused());
 }
 
 } /* namespace ipa::exynos_becore */

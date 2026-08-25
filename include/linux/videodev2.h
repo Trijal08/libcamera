@@ -871,6 +871,7 @@ struct v4l2_pix_format {
 /* Vendor specific - used for Google zumapro (Exynos ISPFE + BE-core) */
 #define V4L2_META_FMT_BECORE_PARAMS	v4l2_fourcc('B', 'E', 'C', 'P') /* zumapro BE-core Parameters */
 #define V4L2_META_FMT_ISPFE_STATS	v4l2_fourcc('I', 'F', 'E', 'S') /* zumapro ISPFE Statistics */
+#define V4L2_META_FMT_ISPFE_PARAMS	v4l2_fourcc('I', 'F', 'E', 'P') /* zumapro ISPFE Parameters */
 
 /*
  * Line-based metadata formats. Remember to update v4l_fill_fmtdesc() when

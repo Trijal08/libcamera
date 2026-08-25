@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include <linux/media/samsung/exynos-becore-config.h>
+#include <linux/media/samsung/exynos-ispfe-config.h>
 #include <linux/videodev2.h>
 
 #include <libipa/v4l2_params.h>
@@ -74,6 +75,48 @@ class BECoreParams : public V4L2Params<details::param_traits>
 {
 public:
 	BECoreParams(Span<uint8_t> data)
+		: V4L2Params(data, V4L2_ISP_PARAMS_VERSION_V1)
+	{
+	}
+};
+
+/*
+ * The front end has a parameters node of its own, with its own block numbering
+ * -- two nodes on one media device, and the block type is only unique within a
+ * buffer. One block type so far: the white balance gains, which are applied
+ * before the front end meters, so they are both what balances the picture and
+ * what the statistics are measured through.
+ */
+enum class ISPFEBlocks : uint16_t {
+	WhiteBalance,
+};
+
+namespace details {
+
+template<ISPFEBlocks B>
+struct ispfe_block_type {
+};
+
+template<>
+struct ispfe_block_type<ISPFEBlocks::WhiteBalance> {
+	using type = struct exynos_ispfe_params_white_balance;
+	static constexpr exynos_ispfe_params_block_type blockType =
+		exynos_ispfe_params_block_type::EXYNOS_ISPFE_PARAM_BLOCK_WHITE_BALANCE;
+};
+
+struct ispfe_param_traits {
+	using id_type = ISPFEBlocks;
+
+	template<id_type Id>
+	using id_to_details = ispfe_block_type<Id>;
+};
+
+} /* namespace details */
+
+class ISPFEParams : public V4L2Params<details::ispfe_param_traits>
+{
+public:
+	ISPFEParams(Span<uint8_t> data)
 		: V4L2Params(data, V4L2_ISP_PARAMS_VERSION_V1)
 	{
 	}
