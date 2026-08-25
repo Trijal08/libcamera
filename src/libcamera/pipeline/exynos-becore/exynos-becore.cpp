@@ -40,6 +40,9 @@
 #include <libcamera/base/log.h>
 #include <libcamera/base/utils.h>
 
+#include <libcamera/ipa/exynos-becore_ipa_interface.h>
+#include <libcamera/ipa/exynos-becore_ipa_proxy.h>
+
 #include <libcamera/camera.h>
 #include <libcamera/control_ids.h>
 #include <libcamera/formats.h>
@@ -84,7 +87,12 @@ public:
 	}
 
 	int init(MediaEntity *sensorEntity);
+	int loadIPA();
+	int allocateParamsBuffers(unsigned int count);
+	void freeParamsBuffers();
 	void imageBufferReady(FrameBuffer *buffer);
+	void paramsBufferReady(FrameBuffer *buffer);
+	void paramsComputed(unsigned int frame, unsigned int bytesused);
 
 	/*
 	 * The one size the back end produces. The processed node reports its
@@ -109,9 +117,26 @@ public:
 	std::unique_ptr<V4L2Subdevice> input_;
 	std::unique_ptr<V4L2VideoDevice> output_;
 	std::unique_ptr<V4L2VideoDevice> raw_;
+	std::unique_ptr<V4L2VideoDevice> params_;
 	Stream stream_;
 	Stream rawStream_;
 	bool rawActive_ = false;
+
+	std::unique_ptr<ipa::exynos_becore::IPAProxyExynosBECore> ipa_;
+	std::vector<std::unique_ptr<FrameBuffer>> paramsBuffers_;
+	std::vector<FrameBuffer *> availableParams_;
+
+	/*
+	 * One entry per request in flight, keyed by the frame number the IPA is
+	 * told, because that number is all it hands back.
+	 */
+	struct FrameInfo {
+		Request *request;
+		FrameBuffer *params;
+		FrameBuffer *image;
+	};
+	std::map<unsigned int, FrameInfo> frames_;
+	unsigned int frame_ = 0;
 
 private:
 	Size outputSize_;
@@ -195,6 +220,12 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 
 	raw_->bufferReady.connect(this, &ExynosBECoreCameraData::imageBufferReady);
 
+	params_ = V4L2VideoDevice::fromEntityName(media_.get(), kParamsName);
+	if (!params_ || params_->open())
+		return -ENODEV;
+
+	params_->bufferReady.connect(this, &ExynosBECoreCameraData::paramsBufferReady);
+
 	/*
 	 * Take both sizes from the nodes themselves. A driver that grew a
 	 * settable output raster would report a range on the processed one, and
@@ -235,6 +266,52 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 	return 0;
 }
 
+int ExynosBECoreCameraData::loadIPA()
+{
+	ipa_ = pipe()->createIPA<ipa::exynos_becore::IPAProxyExynosBECore>(1, 1);
+	if (!ipa_)
+		return -ENOENT;
+
+	ipa_->paramsComputed.connect(this, &ExynosBECoreCameraData::paramsComputed);
+
+	return ipa_->init(IPASettings{ "", sensor_->model() });
+}
+
+/*
+ * The parameters the IPA composed for a frame, and the point at which the
+ * frame is actually queued: the buffer has to reach the driver before the run
+ * that consumes it, and the run is started by the image buffer arriving.
+ */
+void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
+					    unsigned int bytesused)
+{
+	auto it = frames_.find(frame);
+	if (it == frames_.end())
+		return;
+
+	FrameInfo &info = it->second;
+
+	info.params->_d()->metadata().planes()[0].bytesused = bytesused;
+
+	int ret = params_->queueBuffer(info.params);
+	if (ret) {
+		LOG(ExynosBECore, Error)
+			<< "Cannot queue the parameters buffer: " << ret;
+		availableParams_.push_back(info.params);
+		info.params = nullptr;
+	}
+
+	ret = activeDevice()->queueBuffer(info.image);
+	if (ret)
+		LOG(ExynosBECore, Error)
+			<< "Cannot queue the capture buffer: " << ret;
+}
+
+void ExynosBECoreCameraData::paramsBufferReady(FrameBuffer *buffer)
+{
+	availableParams_.push_back(buffer);
+}
+
 void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 {
 	PipelineHandler *pipe = Camera::Private::pipe();
@@ -253,6 +330,13 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 
 	request->_d()->metadata().set(controls::SensorTimestamp,
 				buffer->metadata().timestamp);
+
+	for (auto it = frames_.begin(); it != frames_.end(); ++it) {
+		if (it->second.request == request) {
+			frames_.erase(it);
+			break;
+		}
+	}
 
 	pipe->completeBuffer(request, buffer);
 	pipe->completeRequest(request);
@@ -404,22 +488,18 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 		return ret;
 
 	/*
-	 * The back end's sink pad reports what the producer sends and refuses
-	 * to be told otherwise -- its set_fmt is its get_fmt -- so this is a
-	 * read that checks the two agree rather than a write.
+	 * The back end's sink pad is not set, and not checked either. Its
+	 * set_fmt is its get_fmt, and what it reports is what *link validation*
+	 * last saw the producer send -- so before the first stream it is stale
+	 * by construction, and comparing it here refuses a configuration that
+	 * is perfectly good. The driver reads the live value itself at
+	 * STREAMON, off the remote pad, and refuses there if it cannot place
+	 * it. Logged rather than acted on.
 	 */
-	V4L2SubdeviceFormat inputFormat = sensorFormat;
-	ret = data->input_->setFormat(0, &inputFormat);
-	if (ret)
-		return ret;
-
-	if (inputFormat.size != sensorFormat.size ||
-	    inputFormat.code != sensorFormat.code) {
-		LOG(ExynosBECore, Error)
-			<< "The back end sees " << inputFormat
-			<< " where the front end sends " << sensorFormat;
-		return -EINVAL;
-	}
+	V4L2SubdeviceFormat inputFormat = {};
+	if (!data->input_->getFormat(0, &inputFormat))
+		LOG(ExynosBECore, Debug)
+			<< "The back end's sink pad last saw " << inputFormat;
 
 	data->rawActive_ =
 		static_cast<ExynosBECoreCameraConfiguration *>(config)->raw();
@@ -476,8 +556,40 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 	if (ret)
 		return ret;
 
+	/*
+	 * The raw path is the receiver's own node and the back end does not run
+	 * for it, so there is nothing for an IPA to program.
+	 */
+	if (!data->rawActive_) {
+		ret = data->allocateParamsBuffers(count);
+		if (ret) {
+			dev->releaseBuffers();
+			return ret;
+		}
+
+		ret = data->ipa_->start();
+		if (ret) {
+			data->freeParamsBuffers();
+			dev->releaseBuffers();
+			return ret;
+		}
+
+		ret = data->params_->streamOn();
+		if (ret) {
+			data->ipa_->stop();
+			data->freeParamsBuffers();
+			dev->releaseBuffers();
+			return ret;
+		}
+	}
+
 	ret = dev->streamOn();
 	if (ret) {
+		if (!data->rawActive_) {
+			data->params_->streamOff();
+			data->ipa_->stop();
+			data->freeParamsBuffers();
+		}
 		dev->releaseBuffers();
 		return ret;
 	}
@@ -491,6 +603,14 @@ void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 	V4L2VideoDevice *dev = data->activeDevice();
 
 	dev->streamOff();
+
+	if (!data->rawActive_) {
+		data->params_->streamOff();
+		data->ipa_->stop();
+		data->freeParamsBuffers();
+	}
+
+	data->frames_.clear();
 	dev->releaseBuffers();
 }
 
@@ -506,7 +626,67 @@ int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 		return -ENOENT;
 	}
 
-	return data->activeDevice()->queueBuffer(buffer);
+	if (data->rawActive_)
+		return data->activeDevice()->queueBuffer(buffer);
+
+	if (data->availableParams_.empty()) {
+		LOG(ExynosBECore, Error) << "No parameters buffer is free";
+		return -ENOBUFS;
+	}
+
+	FrameBuffer *params = data->availableParams_.back();
+	data->availableParams_.pop_back();
+
+	unsigned int frame = data->frame_++;
+	data->frames_[frame] = { request, params, buffer };
+
+	/*
+	 * Asynchronous: the buffers are queued from paramsComputed(), so that
+	 * the parameters reach the driver before the frame that consumes them.
+	 */
+	data->ipa_->fillParams(frame, params->cookie());
+
+	return 0;
+}
+
+int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
+{
+	int ret = params_->allocateBuffers(count, &paramsBuffers_);
+	if (ret < 0)
+		return ret;
+
+	std::vector<IPABuffer> ipaBuffers;
+	for (auto [i, buffer] : utils::enumerate(paramsBuffers_)) {
+		Span<const FrameBuffer::Plane> planes = buffer->planes();
+
+		buffer->setCookie(i);
+		ipaBuffers.emplace_back(buffer->cookie(),
+					std::vector<FrameBuffer::Plane>{
+						planes.begin(), planes.end() });
+		availableParams_.push_back(buffer.get());
+	}
+
+	ipa_->mapBuffers(ipaBuffers, false);
+
+	return 0;
+}
+
+void ExynosBECoreCameraData::freeParamsBuffers()
+{
+	std::vector<IPABuffer> ipaBuffers;
+	for (const std::unique_ptr<FrameBuffer> &buffer : paramsBuffers_) {
+		Span<const FrameBuffer::Plane> planes = buffer->planes();
+
+		ipaBuffers.emplace_back(buffer->cookie(),
+					std::vector<FrameBuffer::Plane>{
+						planes.begin(), planes.end() });
+	}
+
+	ipa_->unmapBuffers(ipaBuffers);
+
+	availableParams_.clear();
+	paramsBuffers_.clear();
+	params_->releaseBuffers();
 }
 
 /* -----------------------------------------------------------------------------
@@ -546,6 +726,11 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
 
 	if (data->init(sensors[0]))
 		return false;
+
+	if (data->loadIPA()) {
+		LOG(ExynosBECore, Error) << "No matching IPA found";
+		return false;
+	}
 
 	std::set<Stream *> streams{ &data->stream_, &data->rawStream_ };
 	const std::string id = data->sensor_->id();
