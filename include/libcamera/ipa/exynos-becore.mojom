@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+module ipa.exynos_becore;
+
+import "include/libcamera/ipa/core.mojom";
+
+struct IPAConfigInfo {
+	libcamera.IPACameraSensorInfo sensorInfo;
+	libcamera.ControlInfoMap sensorControls;
+};
+
+interface IPAExynosBECoreInterface {
+	init(libcamera.IPASettings settings) => (int32 ret);
+	start() => (int32 ret);
+	stop();
+
+	configure(IPAConfigInfo configInfo) => (int32 ret);
+
+	mapBuffers(array<libcamera.IPABuffer> buffers, bool readOnly);
+	unmapBuffers(array<libcamera.IPABuffer> buffers);
+
+	[async] fillParams(uint32 request, uint32 bufferId);
+};
+
+interface IPAExynosBECoreEventInterface {
+	paramsComputed(uint32 request, uint32 bytesused);
+};
