@@ -17,10 +17,13 @@
  * across an in-kernel producer interface rather than over a media link, so the
  * only thing a link could describe here is the Bayer stream, and it does.
  *
- * This handler drives the *processed* path: the back end's MCSC output, which
- * is the picture the hardware produced rather than one a GPU debayered. The
- * raw node is left alone; libcamera's `simple` handler already drives it with
- * the software ISP, and the two can run at the same time.
+ * It offers both of the graph's outputs, and they are **alternatives rather
+ * than siblings**: the raw Bayer the receiver writes, or the picture the back
+ * end produced from it. The driver arbitrates a single owner and refuses the
+ * second STREAMON with -EBUSY, because the receiver runs one captured PDMA
+ * program per session and the two paths are two different programs. So a
+ * configuration asks for one or the other, and asking for both is refused
+ * here with a reason rather than at STREAMON with an errno.
  *
  * Named after the ISP rather than the receiver, which is what mali-c55 does
  * with its own RZ/G2L CRU.
@@ -91,15 +94,28 @@ public:
 	 */
 	Size outputSize() const { return outputSize_; }
 
+	Size rawSize() const { return rawSize_; }
+
+	/* The node a configured stream runs on, and the stream it fills. */
+	V4L2VideoDevice *activeDevice()
+	{
+		return rawActive_ ? raw_.get() : output_.get();
+	}
+	Stream *activeStream() { return rawActive_ ? &rawStream_ : &stream_; }
+
 	std::shared_ptr<MediaDevice> media_;
 	std::unique_ptr<CameraSensor> sensor_;
 	std::unique_ptr<V4L2Subdevice> receiver_;
 	std::unique_ptr<V4L2Subdevice> input_;
 	std::unique_ptr<V4L2VideoDevice> output_;
+	std::unique_ptr<V4L2VideoDevice> raw_;
 	Stream stream_;
+	Stream rawStream_;
+	bool rawActive_ = false;
 
 private:
 	Size outputSize_;
+	Size rawSize_;
 };
 
 class ExynosBECoreCameraConfiguration : public CameraConfiguration
@@ -112,8 +128,12 @@ public:
 
 	Status validate() override;
 
+	/* Which of the two paths validate() settled on. */
+	bool raw() const { return raw_; }
+
 private:
 	ExynosBECoreCameraData *data_;
+	bool raw_ = false;
 };
 
 class PipelineHandlerExynosBECore : public PipelineHandler
@@ -169,10 +189,16 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 
 	output_->bufferReady.connect(this, &ExynosBECoreCameraData::imageBufferReady);
 
+	raw_ = V4L2VideoDevice::fromEntityName(media_.get(), kRawName);
+	if (!raw_ || raw_->open())
+		return -ENODEV;
+
+	raw_->bufferReady.connect(this, &ExynosBECoreCameraData::imageBufferReady);
+
 	/*
-	 * Take the output size from the node itself. A driver that grew a
-	 * settable one would report a range here instead, and this is the one
-	 * place that would have to notice.
+	 * Take both sizes from the nodes themselves. A driver that grew a
+	 * settable output raster would report a range on the processed one, and
+	 * this is the place that would have to notice.
 	 */
 	V4L2DeviceFormat format;
 	int ret = output_->getFormat(&format);
@@ -187,11 +213,24 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 	}
 
 	outputSize_ = format.size;
+
+	ret = raw_->getFormat(&format);
+	if (ret)
+		return ret;
+
+	if (format.fourcc != V4L2PixelFormat(V4L2_PIX_FMT_SRGGB10)) {
+		LOG(ExynosBECore, Error)
+			<< "The raw node reports " << format.fourcc
+			<< ", not SRGGB10";
+		return -EINVAL;
+	}
+
+	rawSize_ = format.size;
 	properties_ = sensor_->properties();
 
 	LOG(ExynosBECore, Info)
-		<< "Back end produces " << outputSize_ << " NV21 from "
-		<< sensor_->model();
+		<< "Back end produces " << outputSize_ << " NV21, receiver "
+		<< rawSize_ << " SRGGB10, from " << sensor_->model();
 
 	return 0;
 }
@@ -242,18 +281,30 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 
 	StreamConfiguration &cfg = config_[0];
 
-	if (cfg.pixelFormat != formats::NV21) {
-		cfg.pixelFormat = formats::NV21;
+	/*
+	 * The format decides which of the graph's two outputs this is. An
+	 * application that asked for the raw role got SRGGB10 from
+	 * generateConfiguration(); one that built a configuration by hand and
+	 * named a format neither node offers gets the processed path, which is
+	 * the one it almost certainly wanted.
+	 */
+	raw_ = cfg.pixelFormat == formats::SRGGB10;
+
+	const PixelFormat wanted = raw_ ? formats::SRGGB10 : formats::NV21;
+	const Size size = raw_ ? data_->rawSize() : data_->outputSize();
+
+	if (cfg.pixelFormat != wanted) {
+		cfg.pixelFormat = wanted;
 		status = Adjusted;
 	}
 
 	/*
-	 * One size, and it is the hardware's. Adjusting rather than refusing is
-	 * what lets an application ask for what it wants and be told what it
-	 * gets, which is the whole point of validate().
+	 * One size per path, and it is the hardware's. Adjusting rather than
+	 * refusing is what lets an application ask for what it wants and be
+	 * told what it gets, which is the whole point of validate().
 	 */
-	if (cfg.size != data_->outputSize()) {
-		cfg.size = data_->outputSize();
+	if (cfg.size != size) {
+		cfg.size = size;
 		status = Adjusted;
 	}
 
@@ -262,16 +313,18 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 		status = Adjusted;
 	}
 
+	V4L2VideoDevice *dev = raw_ ? data_->raw_.get() : data_->output_.get();
+
 	V4L2DeviceFormat format;
-	format.fourcc = data_->output_->toV4L2PixelFormat(cfg.pixelFormat);
+	format.fourcc = dev->toV4L2PixelFormat(cfg.pixelFormat);
 	format.size = cfg.size;
 
-	if (data_->output_->tryFormat(&format))
+	if (dev->tryFormat(&format))
 		return Invalid;
 
 	cfg.stride = format.planes[0].bpl;
 	cfg.frameSize = format.planes[0].size;
-	cfg.setStream(&data_->stream_);
+	cfg.setStream(raw_ ? &data_->rawStream_ : &data_->stream_);
 
 	return status;
 }
@@ -287,30 +340,31 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
 	if (roles.empty())
 		return config;
 
+	/*
+	 * One at a time, and the driver is why: it arbitrates a single owner
+	 * over the receiver and refuses the second STREAMON with -EBUSY,
+	 * because the raw path and the back end's are two different captured
+	 * PDMA programs and it runs one per session. Refusing here with a
+	 * reason beats being refused later with an errno.
+	 */
 	if (roles.size() > 1) {
 		LOG(ExynosBECore, Error)
-			<< "Only one stream is supported";
+			<< "The raw and processed paths are alternatives; "
+			   "the receiver runs one program at a time";
 		return nullptr;
 	}
 
-	/*
-	 * Raw is the front end's node and libcamera's `simple` handler already
-	 * drives it. Say so rather than silently handing back a processed
-	 * stream under a raw role.
-	 */
-	if (roles[0] == StreamRole::Raw) {
-		LOG(ExynosBECore, Error)
-			<< "The raw role belongs to the front end's own node";
-		return nullptr;
-	}
+	const bool raw = roles[0] == StreamRole::Raw;
+	const PixelFormat pixelFormat = raw ? formats::SRGGB10 : formats::NV21;
+	const Size size = raw ? data->rawSize() : data->outputSize();
 
 	std::map<PixelFormat, std::vector<SizeRange>> formats{
-		{ formats::NV21, { SizeRange{ data->outputSize() } } },
+		{ pixelFormat, { SizeRange{ size } } },
 	};
 
 	StreamConfiguration cfg(StreamFormats{ formats });
-	cfg.pixelFormat = formats::NV21;
-	cfg.size = data->outputSize();
+	cfg.pixelFormat = pixelFormat;
+	cfg.size = size;
 	cfg.bufferCount = 4;
 
 	config->addConfiguration(cfg);
@@ -367,23 +421,32 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 		return -EINVAL;
 	}
 
+	data->rawActive_ =
+		static_cast<ExynosBECoreCameraConfiguration *>(config)->raw();
+
+	V4L2VideoDevice *dev = data->activeDevice();
+
 	V4L2DeviceFormat outputFormat;
-	outputFormat.fourcc = data->output_->toV4L2PixelFormat(cfg.pixelFormat);
+	outputFormat.fourcc = dev->toV4L2PixelFormat(cfg.pixelFormat);
 	outputFormat.size = cfg.size;
 
-	ret = data->output_->setFormat(&outputFormat);
+	ret = dev->setFormat(&outputFormat);
 	if (ret)
 		return ret;
 
 	if (outputFormat.size != cfg.size ||
-	    outputFormat.fourcc != data->output_->toV4L2PixelFormat(cfg.pixelFormat)) {
+	    outputFormat.fourcc != dev->toV4L2PixelFormat(cfg.pixelFormat)) {
 		LOG(ExynosBECore, Error)
-			<< "The processed node took " << outputFormat
+			<< "The node took " << outputFormat
 			<< " where " << cfg.toString() << " was configured";
 		return -EINVAL;
 	}
 
-	cfg.setStream(&data->stream_);
+	cfg.setStream(data->activeStream());
+
+	LOG(ExynosBECore, Info)
+		<< "Configured the " << (data->rawActive_ ? "raw" : "processed")
+		<< " path at " << cfg.toString();
 
 	return 0;
 }
@@ -397,24 +460,25 @@ int PipelineHandlerExynosBECore::exportFrameBuffers(Camera *camera,
 						    std::vector<std::unique_ptr<FrameBuffer>> *buffers)
 {
 	ExynosBECoreCameraData *data = cameraData(camera);
-	unsigned int count = data->stream_.configuration().bufferCount;
+	unsigned int count = data->activeStream()->configuration().bufferCount;
 
-	return data->output_->exportBuffers(count, buffers);
+	return data->activeDevice()->exportBuffers(count, buffers);
 }
 
 int PipelineHandlerExynosBECore::start(Camera *camera,
 				       [[maybe_unused]] const ControlList *controls)
 {
 	ExynosBECoreCameraData *data = cameraData(camera);
-	unsigned int count = data->stream_.configuration().bufferCount;
+	V4L2VideoDevice *dev = data->activeDevice();
+	unsigned int count = data->activeStream()->configuration().bufferCount;
 
-	int ret = data->output_->importBuffers(count);
+	int ret = dev->importBuffers(count);
 	if (ret)
 		return ret;
 
-	ret = data->output_->streamOn();
+	ret = dev->streamOn();
 	if (ret) {
-		data->output_->releaseBuffers();
+		dev->releaseBuffers();
 		return ret;
 	}
 
@@ -424,24 +488,25 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 {
 	ExynosBECoreCameraData *data = cameraData(camera);
+	V4L2VideoDevice *dev = data->activeDevice();
 
-	data->output_->streamOff();
-	data->output_->releaseBuffers();
+	dev->streamOff();
+	dev->releaseBuffers();
 }
 
 int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 						    Request *request)
 {
 	ExynosBECoreCameraData *data = cameraData(camera);
-	FrameBuffer *buffer = request->findBuffer(&data->stream_);
+	FrameBuffer *buffer = request->findBuffer(data->activeStream());
 
 	if (!buffer) {
 		LOG(ExynosBECore, Error)
-			<< "Request has no buffer for the processed stream";
+			<< "Request has no buffer for the configured stream";
 		return -ENOENT;
 	}
 
-	return data->output_->queueBuffer(buffer);
+	return data->activeDevice()->queueBuffer(buffer);
 }
 
 /* -----------------------------------------------------------------------------
@@ -482,7 +547,7 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
 	if (data->init(sensors[0]))
 		return false;
 
-	std::set<Stream *> streams{ &data->stream_ };
+	std::set<Stream *> streams{ &data->stream_, &data->rawStream_ };
 	const std::string id = data->sensor_->id();
 	std::shared_ptr<Camera> camera =
 		Camera::create(std::move(data), id, streams);
