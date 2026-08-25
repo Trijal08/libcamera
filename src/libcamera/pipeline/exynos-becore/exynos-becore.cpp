@@ -76,6 +76,7 @@ constexpr const char *kStatsName = "exynos-ispfe statistics";
 constexpr const char *kInputName = "exynos-becore input";
 constexpr const char *kOutputName = "exynos-becore MCSC NV21 capture";
 constexpr const char *kParamsName = "exynos-becore parameters";
+constexpr const char *kFrontParamsName = "exynos-ispfe parameters";
 
 } /* namespace */
 
@@ -96,7 +97,12 @@ public:
 	void freeStatsBuffers();
 	void imageBufferReady(FrameBuffer *buffer);
 	void paramsBufferReady(FrameBuffer *buffer);
-	void paramsComputed(unsigned int frame, unsigned int bytesused);
+	void frontParamsBufferReady(FrameBuffer *buffer)
+	{
+		availableFrontParams_.push_back(buffer);
+	}
+	void paramsComputed(unsigned int frame, unsigned int bytesused,
+			    unsigned int frontEndBytesused);
 	void statsBufferReady(FrameBuffer *buffer);
 	void frameStart(uint32_t sequence) { lastFrameStart_ = sequence; }
 	void setSensorControls(const ControlList &controls);
@@ -125,6 +131,7 @@ public:
 	std::unique_ptr<V4L2VideoDevice> output_;
 	std::unique_ptr<V4L2VideoDevice> raw_;
 	std::unique_ptr<V4L2VideoDevice> params_;
+	std::unique_ptr<V4L2VideoDevice> frontParams_;
 	std::unique_ptr<V4L2VideoDevice> stats_;
 	std::unique_ptr<DelayedControls> delayedCtrls_;
 	Stream stream_;
@@ -134,7 +141,10 @@ public:
 	std::unique_ptr<ipa::exynos_becore::IPAProxyExynosBECore> ipa_;
 	std::vector<std::unique_ptr<FrameBuffer>> paramsBuffers_;
 	std::vector<FrameBuffer *> availableParams_;
+	std::vector<std::unique_ptr<FrameBuffer>> frontParamsBuffers_;
+	std::vector<FrameBuffer *> availableFrontParams_;
 	std::vector<std::unique_ptr<FrameBuffer>> statsBuffers_;
+	static constexpr unsigned int frontParamsCookieBase = 32;
 	static constexpr unsigned int statsCookieBase = 64;
 	uint32_t lastFrameStart_ = 0;
 
@@ -145,6 +155,7 @@ public:
 	struct FrameInfo {
 		Request *request;
 		FrameBuffer *params;
+		FrameBuffer *frontParams;
 		FrameBuffer *image;
 	};
 	std::map<unsigned int, FrameInfo> frames_;
@@ -238,6 +249,14 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 
 	params_->bufferReady.connect(this, &ExynosBECoreCameraData::paramsBufferReady);
 
+	frontParams_ = V4L2VideoDevice::fromEntityName(media_.get(),
+						       kFrontParamsName);
+	if (!frontParams_ || frontParams_->open())
+		return -ENODEV;
+
+	frontParams_->bufferReady.connect(this,
+					  &ExynosBECoreCameraData::frontParamsBufferReady);
+
 	stats_ = V4L2VideoDevice::fromEntityName(media_.get(), kStatsName);
 	if (!stats_ || stats_->open())
 		return -ENODEV;
@@ -320,7 +339,8 @@ int ExynosBECoreCameraData::loadIPA()
  * that consumes it, and the run is started by the image buffer arriving.
  */
 void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
-					    unsigned int bytesused)
+					    unsigned int bytesused,
+					    unsigned int frontEndBytesused)
 {
 	auto it = frames_.find(frame);
 	if (it == frames_.end())
@@ -329,6 +349,8 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 	FrameInfo &info = it->second;
 
 	info.params->_d()->metadata().planes()[0].bytesused = bytesused;
+	info.frontParams->_d()->metadata().planes()[0].bytesused =
+		frontEndBytesused;
 
 	int ret = params_->queueBuffer(info.params);
 	if (ret) {
@@ -336,6 +358,15 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 			<< "Cannot queue the parameters buffer: " << ret;
 		availableParams_.push_back(info.params);
 		info.params = nullptr;
+	}
+
+	ret = frontParams_->queueBuffer(info.frontParams);
+	if (ret) {
+		LOG(ExynosBECore, Error)
+			<< "Cannot queue the front end's parameters buffer: "
+			<< ret;
+		availableFrontParams_.push_back(info.frontParams);
+		info.frontParams = nullptr;
 	}
 
 	ret = activeDevice()->queueBuffer(info.image);
@@ -618,6 +649,12 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 		ret = data->params_->setFormat(&paramsFormat);
 		if (ret)
 			return ret;
+
+		V4L2DeviceFormat frontFormat;
+		frontFormat.fourcc = V4L2PixelFormat(V4L2_META_FMT_ISPFE_PARAMS);
+		ret = data->frontParams_->setFormat(&frontFormat);
+		if (ret)
+			return ret;
 	}
 
 	LOG(ExynosBECore, Info)
@@ -683,9 +720,12 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 
 		ret = data->params_->streamOn();
 		if (!ret)
+			ret = data->frontParams_->streamOn();
+		if (!ret)
 			ret = data->stats_->streamOn();
 		if (ret) {
 			data->receiver_->setFrameStartEnabled(false);
+			data->frontParams_->streamOff();
 			data->params_->streamOff();
 			data->ipa_->stop();
 			data->freeStatsBuffers();
@@ -727,6 +767,7 @@ void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 
 	if (!data->rawActive_) {
 		data->stats_->streamOff();
+		data->frontParams_->streamOff();
 		data->params_->streamOff();
 		data->receiver_->setFrameStartEnabled(false);
 		data->ipa_->stop();
@@ -753,22 +794,25 @@ int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 	if (data->rawActive_)
 		return data->activeDevice()->queueBuffer(buffer);
 
-	if (data->availableParams_.empty()) {
+	if (data->availableParams_.empty() ||
+	    data->availableFrontParams_.empty()) {
 		LOG(ExynosBECore, Error) << "No parameters buffer is free";
 		return -ENOBUFS;
 	}
 
 	FrameBuffer *params = data->availableParams_.back();
 	data->availableParams_.pop_back();
+	FrameBuffer *frontParams = data->availableFrontParams_.back();
+	data->availableFrontParams_.pop_back();
 
 	unsigned int frame = data->frame_++;
-	data->frames_[frame] = { request, params, buffer };
+	data->frames_[frame] = { request, params, frontParams, buffer };
 
 	/*
 	 * Asynchronous: the buffers are queued from paramsComputed(), so that
 	 * the parameters reach the driver before the frame that consumes them.
 	 */
-	data->ipa_->fillParams(frame, params->cookie());
+	data->ipa_->fillParams(frame, params->cookie(), frontParams->cookie());
 
 	return 0;
 }
@@ -779,6 +823,13 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
 	if (ret < 0)
 		return ret;
 
+	ret = frontParams_->allocateBuffers(count, &frontParamsBuffers_);
+	if (ret < 0) {
+		params_->releaseBuffers();
+		paramsBuffers_.clear();
+		return ret;
+	}
+
 	std::vector<IPABuffer> ipaBuffers;
 	for (auto [i, buffer] : utils::enumerate(paramsBuffers_)) {
 		Span<const FrameBuffer::Plane> planes = buffer->planes();
@@ -788,6 +839,16 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
 					std::vector<FrameBuffer::Plane>{
 						planes.begin(), planes.end() });
 		availableParams_.push_back(buffer.get());
+	}
+
+	for (auto [i, buffer] : utils::enumerate(frontParamsBuffers_)) {
+		Span<const FrameBuffer::Plane> planes = buffer->planes();
+
+		buffer->setCookie(i + frontParamsCookieBase);
+		ipaBuffers.emplace_back(buffer->cookie(),
+					std::vector<FrameBuffer::Plane>{
+						planes.begin(), planes.end() });
+		availableFrontParams_.push_back(buffer.get());
 	}
 
 	ipa_->mapBuffers(ipaBuffers, false);
@@ -837,12 +898,14 @@ void ExynosBECoreCameraData::freeStatsBuffers()
 void ExynosBECoreCameraData::freeParamsBuffers()
 {
 	std::vector<IPABuffer> ipaBuffers;
-	for (const std::unique_ptr<FrameBuffer> &buffer : paramsBuffers_) {
-		Span<const FrameBuffer::Plane> planes = buffer->planes();
+	for (const auto *pool : { &paramsBuffers_, &frontParamsBuffers_ }) {
+		for (const std::unique_ptr<FrameBuffer> &buffer : *pool) {
+			Span<const FrameBuffer::Plane> planes = buffer->planes();
 
-		ipaBuffers.emplace_back(buffer->cookie(),
-					std::vector<FrameBuffer::Plane>{
-						planes.begin(), planes.end() });
+			ipaBuffers.emplace_back(buffer->cookie(),
+						std::vector<FrameBuffer::Plane>{
+							planes.begin(), planes.end() });
+		}
 	}
 
 	ipa_->unmapBuffers(ipaBuffers);
@@ -850,6 +913,9 @@ void ExynosBECoreCameraData::freeParamsBuffers()
 	availableParams_.clear();
 	paramsBuffers_.clear();
 	params_->releaseBuffers();
+	availableFrontParams_.clear();
+	frontParamsBuffers_.clear();
+	frontParams_->releaseBuffers();
 }
 
 /* -----------------------------------------------------------------------------
@@ -866,6 +932,7 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
 	dm.add(kInputName);
 	dm.add(kOutputName);
 	dm.add(kParamsName);
+	dm.add(kFrontParamsName);
 
 	std::shared_ptr<MediaDevice> media = acquireMediaDevice(enumerator, dm);
 	if (!media)
