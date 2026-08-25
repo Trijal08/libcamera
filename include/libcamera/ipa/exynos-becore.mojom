@@ -19,12 +19,14 @@ interface IPAExynosBECoreInterface {
 	mapBuffers(array<libcamera.IPABuffer> buffers, bool readOnly);
 	unmapBuffers(array<libcamera.IPABuffer> buffers);
 
-	[async] fillParams(uint32 request, uint32 bufferId);
+	[async] fillParams(uint32 request, uint32 bufferId,
+			   uint32 frontEndBufferId);
 	[async] processStats(uint32 request, uint32 bufferId,
 			     libcamera.ControlList sensorControls);
 };
 
 interface IPAExynosBECoreEventInterface {
-	paramsComputed(uint32 request, uint32 bytesused);
+	paramsComputed(uint32 request, uint32 bytesused,
+		       uint32 frontEndBytesused);
 	setSensorControls(libcamera.ControlList sensorControls);
 };
