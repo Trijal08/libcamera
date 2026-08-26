@@ -132,6 +132,22 @@ public:
 	}
 };
 
+/*
+ * What an algorithm's prepare() is handed.
+ *
+ * Two parameters nodes on one media device, and a block type is only unique
+ * within a buffer, so this is a pair rather than one buffer. Most algorithms
+ * reach for exactly one end of it; the exposure loop reaches for neither,
+ * because it drives the sensor over V4L2 controls instead.
+ *
+ * A raw stream has a front end and no back end at all, so `backEnd` is null
+ * there and an algorithm that needs it declares `backEndOnly_`.
+ */
+struct ExynosBECoreParams {
+	BECoreParams *backEnd;
+	ISPFEParams *frontEnd;
+};
+
 } /* namespace ipa::exynos_becore */
 
 } /* namespace libcamera */

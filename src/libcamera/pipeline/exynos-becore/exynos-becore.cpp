@@ -104,6 +104,7 @@ public:
 	{
 		availableFrontParams_.push_back(buffer);
 	}
+	void metadataReady(unsigned int frame, const ControlList &metadata);
 	void paramsComputed(unsigned int frame, unsigned int bytesused,
 			    unsigned int frontEndBytesused);
 	void statsBufferReady(FrameBuffer *buffer);
@@ -137,6 +138,13 @@ public:
 	std::unique_ptr<V4L2VideoDevice> frontParams_;
 	std::unique_ptr<V4L2VideoDevice> stats_;
 	std::unique_ptr<DelayedControls> delayedCtrls_;
+
+	/*
+	 * The sensor's own line timing, kept so that this file can report a
+	 * frame's exposure in microseconds rather than as the line count it
+	 * arrives as.
+	 */
+	utils::Duration lineDuration_;
 	Stream stream_;
 	Stream rawStream_;
 	bool rawActive_ = false;
@@ -333,6 +341,7 @@ int ExynosBECoreCameraData::loadIPA()
 	if (!ipa_)
 		return -ENOENT;
 
+	ipa_->metadataReady.connect(this, &ExynosBECoreCameraData::metadataReady);
 	ipa_->paramsComputed.connect(this, &ExynosBECoreCameraData::paramsComputed);
 	ipa_->setSensorControls.connect(this, &ExynosBECoreCameraData::setSensorControls);
 
@@ -350,6 +359,26 @@ int ExynosBECoreCameraData::loadIPA()
 					"uncalibrated.yaml");
 
 	return ipa_->init(IPASettings{ tuningFile, sensor_->model() });
+}
+
+/*
+ * What the IPA decided for a frame, as controls the application can read.
+ *
+ * It arrives with the parameters rather than with the statistics, because the
+ * statistics are not paired with requests here and so cannot say which frame
+ * they describe.  What the IPA reports is therefore what it is *applying* to
+ * this frame -- the colour matrix, the white balance gains and the illuminant
+ * it estimated -- and not what the sensor was doing, which this file reports
+ * itself from its own DelayedControls when the image arrives.
+ */
+void ExynosBECoreCameraData::metadataReady(unsigned int frame,
+					   const ControlList &metadata)
+{
+	auto it = frames_.find(frame);
+	if (it == frames_.end())
+		return;
+
+	it->second.request->_d()->metadata().merge(metadata);
 }
 
 /*
@@ -450,6 +479,27 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 
 	request->_d()->metadata().set(controls::SensorTimestamp,
 				buffer->metadata().timestamp);
+
+	/*
+	 * What the sensor was actually doing for this frame, which is this
+	 * file's to report rather than the IPA's: the IPA knows what it *asked*
+	 * for, and the sensor applies a control two frames later.
+	 * DelayedControls exists to hold exactly that difference, and it is
+	 * indexed by the sequence the frame arrived with.
+	 *
+	 * `AnalogueGain` is **not** reported with it, and the reason is a build
+	 * one rather than a design one: the control carries a multiplier and
+	 * the sensor gives a register code, the conversion is the sensor's gain
+	 * law, and that lives in `libipa` -- which a pipeline handler has no
+	 * include path to.  The IPA has the law and knows only what it
+	 * requested, so neither side can state it truthfully today.
+	 */
+	ControlList sensorControls = delayedCtrls_->get(buffer->metadata().sequence);
+	if (sensorControls.contains(V4L2_CID_EXPOSURE))
+		request->_d()->metadata().set(
+			controls::ExposureTime,
+			static_cast<int32_t>(sensorControls.get(V4L2_CID_EXPOSURE).get<int32_t>() *
+					     lineDuration_.get<std::micro>()));
 
 	for (auto it = frames_.begin(); it != frames_.end(); ++it) {
 		if (it->second.request == request) {
@@ -699,6 +749,16 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 			return ret;
 
 		ipaConfig.sensorControls = data->sensor_->controls();
+
+		/*
+		 * The same two numbers the IPA reads, kept here so that a
+		 * frame's exposure can be reported in microseconds and its gain
+		 * as a multiplier when the image arrives.
+		 */
+		data->lineDuration_ = ipaConfig.sensorInfo.pixelRate
+				    ? ipaConfig.sensorInfo.minLineLength * 1.0s /
+					      ipaConfig.sensorInfo.pixelRate
+				    : 0.0s;
 
 		ret = data->ipa_->configure(ipaConfig);
 		if (ret)
