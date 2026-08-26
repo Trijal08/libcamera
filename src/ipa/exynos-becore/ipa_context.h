@@ -73,6 +73,9 @@ struct IPAActiveState {
 		int32_t exposure;
 		int32_t gainCode;
 		double luma;
+		int32_t meteringMode;
+		int32_t constraintMode;
+		int32_t exposureMode;
 	} agc;
 
 	struct {
@@ -101,6 +104,9 @@ struct IPAFrameContext : public FrameContext {
 		double luma;
 		int32_t exposure;
 		int32_t gainCode;
+		int32_t meteringMode;
+		int32_t constraintMode;
+		int32_t exposureMode;
 	} agc;
 
 	struct {

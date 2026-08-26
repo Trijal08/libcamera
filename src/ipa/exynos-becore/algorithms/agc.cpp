@@ -4,16 +4,16 @@
  *
  * Google zumapro BE-core auto exposure
  *
- * Mean relative luminance over the front end's exposure grid, and a damped
- * proportional step towards a target. Deliberately the simplest thing that
- * closes the loop.
+ * `libipa`'s AgcMeanLuminance, which this became once the front end's histogram
+ * was published: it wants a Histogram for its quantile constraints and takes
+ * the mean it drives towards from `estimateLuminance()`, which the IPA supplies.
+ * This graph has both -- the histogram from LMP, the mean from the exposure
+ * grid -- and they are complementary rather than ordered. A quantile is not
+ * derivable from a mean, and a *weighted* mean is not derivable from a
+ * distribution: the grid has 64 x 48 regions where the histogram has one.
  *
- * `libipa`'s AgcMeanLuminance is what this should become and cannot yet: it
- * wants a Histogram, and the statistics interface publishes two 64x48 grids of
- * per-region sums and counts and nothing else. The hardware *does* produce a
- * per-pixel RGBY histogram -- LMP writes it to memory on every frame through a
- * gate the driver already sets -- so this is a temporary state rather than a
- * standing one, and the swap when it is published is inside this file.
+ * So the split is: the grid decides where the exposure should sit, the
+ * histogram decides how far the constraints will let it go.
  */
 
 #include "agc.h"
@@ -36,25 +36,24 @@ namespace algorithms {
 
 int Agc::init(IPAContext &context, const ValueNode &tuningData)
 {
-	target_ = tuningData["relativeLuminanceTarget"].get<double>(target_);
-	damping_ = tuningData["damping"].get<double>(damping_);
+	int ret = parseTuningData(tuningData);
+	if (ret)
+		return ret;
+
 	fullScale_ = tuningData["gridFullScale"].get<double>(fullScale_);
 
 	/*
-	 * Bring-up knobs rather than an interface, kept because the target and
-	 * the full scale are both readings rather than facts and sweeping them
-	 * is how the brightness value the colour table uses was checked.
+	 * A bring-up knob, kept because the grid's full scale is a reading
+	 * rather than a fact -- see estimateLuminance() -- and sweeping it is
+	 * how that was established.
 	 */
-	if (const char *env = getenv("EXYNOS_BECORE_AGC_TARGET"))
-		target_ = atof(env);
 	if (const char *env = getenv("EXYNOS_BECORE_AGC_MAX"))
 		fullScale_ = atof(env);
 	enabled_ = !getenv("EXYNOS_BECORE_AGC_OFF");
 
-	if (target_ <= 0.0 || fullScale_ <= 0.0) {
+	if (fullScale_ <= 0.0) {
 		LOG(ExynosBECoreAgc, Error)
-			<< "The luminance target and the grid full scale have"
-			   " to be positive";
+			<< "The grid full scale has to be positive";
 		return -EINVAL;
 	}
 
@@ -63,6 +62,8 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 	mode_ = tuningData["meteringMode"].get<int32_t>(controls::MeteringMatrix);
 	context.ctrlMap[&controls::AeMeteringMode] =
 		ControlInfo(controls::AeMeteringModeValues, mode_);
+	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
+	context.ctrlMap.merge(controls());
 
 	return 0;
 }
@@ -71,18 +72,31 @@ int Agc::configure(IPAContext &context,
 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
 {
 	const IPASessionConfiguration &config = context.configuration;
+	IPAActiveState &state = context.activeState;
 
 	/*
 	 * The control's own default, not its minimum. Seeding at the minimum
 	 * hands the sensor one line of exposure on the first step, and a loop
-	 * that starts from black takes a second to climb out of it -- if it
-	 * climbs out at all.
+	 * that starts from black takes a second to climb out of it.
 	 */
-	context.activeState.agc.exposure = config.sensor.defExposure;
-	context.activeState.agc.gainCode = config.sensor.defGainCode;
-	context.activeState.agc.luma = 0.0;
+	state.agc.exposure = config.sensor.defExposure;
+	state.agc.gainCode = config.sensor.defGainCode;
+	state.agc.luma = 0.0;
+	state.agc.meteringMode = mode_;
+	state.agc.constraintMode = constraintModes().begin()->first;
+	state.agc.exposureMode = exposureModeHelpers().begin()->first;
 
 	registerControls(context);
+
+	AgcMeanLuminance::configure(config.sensor.lineDuration,
+				    context.camHelper.get());
+
+	setLimits(config.sensor.minExposure * config.sensor.lineDuration,
+		  config.sensor.maxExposure * config.sensor.lineDuration,
+		  context.camHelper->gain(config.sensor.minGainCode),
+		  context.camHelper->gain(config.sensor.maxGainCode), {});
+
+	resetFrameCount();
 
 	return 0;
 }
@@ -115,16 +129,15 @@ void Agc::registerControls(IPAContext &context) const
  * The weight of each metering region, which is the whole of what a metering
  * mode is.
  *
- * This grid has 64 x 48 regions where the hardware libipa's AgcMeanLuminance
- * was written against has a few dozen, so the modes can be described rather
- * than tabulated: a tuning file with 3,072 weights in it would be a table
- * nobody could read or check, and every shape worth having is a function of
- * where the region sits.
+ * This grid has 64 x 48 regions where the hardware AgcMeanLuminance was written
+ * against has a few dozen, so the modes can be described rather than tabulated:
+ * a tuning file with 3,072 weights in it would be a table nobody could read or
+ * check, and every shape worth having is a function of where the region sits.
  *
  * The falloff is on the *normalised* radius -- distance from the centre over
- * the distance to the corner -- so a mode means the same thing at any grid
- * size and at any aspect ratio, which matters here because the chain crop
- * changes both.
+ * the distance to the corner -- so a mode means the same thing at any grid size
+ * and at any aspect ratio, which matters here because the chain crop changes
+ * both.
  */
 void Agc::buildWeights(unsigned int rows, unsigned int columns) const
 {
@@ -136,7 +149,6 @@ void Agc::buildWeights(unsigned int rows, unsigned int columns) const
 
 	for (unsigned int row = 0; row < rows; row++) {
 		for (unsigned int col = 0; col < columns; col++) {
-			/* Region centres in [-1, 1] on each axis. */
 			double y = rows > 1 ? (2.0 * row + 1.0) / rows - 1.0 : 0.0;
 			double x = columns > 1 ? (2.0 * col + 1.0) / columns - 1.0 : 0.0;
 			double r = std::hypot(x, y) / std::sqrt(2.0);
@@ -157,9 +169,9 @@ void Agc::buildWeights(unsigned int rows, unsigned int columns) const
 			case controls::MeteringSpot:
 				/*
 				 * The middle sixth of the frame's diagonal, and
-				 * nothing outside it. A hard edge is what a
-				 * spot meter is for -- the point is to exclude
-				 * the surround, not to taper into it.
+				 * nothing outside it. A hard edge is what a spot
+				 * meter is for -- the point is to exclude the
+				 * surround, not to taper into it.
 				 */
 				w = r <= 1.0 / 6.0 ? 1.0 : 0.0;
 				break;
@@ -173,11 +185,6 @@ void Agc::buildWeights(unsigned int rows, unsigned int columns) const
 		}
 	}
 
-	/*
-	 * A mode that weighted nothing would divide by zero further down, and
-	 * on a grid small enough that the spot rounds away to nothing that is
-	 * reachable rather than theoretical.
-	 */
 	double total = 0.0;
 	for (double w : weights_)
 		total += w;
@@ -194,92 +201,124 @@ void Agc::buildWeights(unsigned int rows, unsigned int columns) const
 }
 
 /*
- * Per channel over the whole grid rather than per region: this grid counts per
- * colour, and a region where a channel saw nothing usable contributes to
- * neither sum nor count. Accumulating per region and dividing by a count of
- * *contributions* looks equivalent and is not -- when a dark frame leaves only
- * a handful of regions with any usable samples at all, the weights no longer
- * add to one and the answer runs away by orders of magnitude, which is exactly
- * what it did.
+ * One luma per region, in the grid's own units, and the weights that go with
+ * them.
  *
- * The grid is metered after lens shading correction and excludes dark and
- * saturated samples from its sums rather than clamping them in.
+ * The region's four colour sums are signed -- samples reach this grid after
+ * black level subtraction and a region darker than the pedestal goes below
+ * zero -- and each is a sum over the samples that were neither dark nor
+ * saturated, which is what the metering thresholds decide.
+ *
+ * Returns false when the grid describes nothing, which is not the same as a
+ * black frame: a black frame has means near zero and a count.
  */
-double Agc::meter(const exynos_ispfe_stats_ae &ae) const
+bool Agc::meter(const exynos_ispfe_stats_ae &ae)
 {
-	/*
-	 * Signed, because a region darker than the black level pedestal sums
-	 * below zero and the grid says so -- see the note on @sum in the uapi
-	 * header. Accumulating these unsigned turns each such region into about
-	 * 4.29 billion, and a loop metering through that drives the exposure to
-	 * the sensor's minimum and cannot climb out.
-	 */
-	uint64_t dark[4] = {};
-	uint64_t saturated[4] = {};
-
 	unsigned int rows = std::min<unsigned int>(ae.header.rows,
 						   EXYNOS_ISPFE_STATS_ROWS);
 	unsigned int columns = std::min<unsigned int>(ae.header.columns,
 						      EXYNOS_ISPFE_STATS_COLUMNS);
 
+	if (!rows || !columns)
+		return false;
+
 	buildWeights(rows, columns);
-
-	/*
-	 * The sums are weighted and the counts are weighted with them, so what
-	 * comes out is still a mean of samples -- a weighted sum over an
-	 * unweighted count would be a different quantity that happened to have
-	 * the same units, and it would move with the mode even on a flat field.
-	 */
-	double sums[4] = {};
-	double counts[4] = {};
-
-	for (unsigned int row = 0; row < rows; row++) {
-		for (unsigned int col = 0; col < columns; col++) {
-			const exynos_ispfe_stats_ae_region &region =
-				ae.regions[row * EXYNOS_ISPFE_STATS_COLUMNS + col];
-			double w = weights_[static_cast<size_t>(row) * columns + col];
-
-			for (unsigned int c = 0; c < 4; c++) {
-				sums[c] += w * region.sum[c];
-				counts[c] += w * region.usable_count[c];
-				dark[c] += region.dark_count[c];
-				saturated[c] += region.saturated_count[c];
-			}
-		}
-	}
+	means_.assign(static_cast<size_t>(rows) * columns, 0.0);
 
 	/* Rec.601 over the four Bayer sites, the two greens averaged. */
 	static constexpr double kWeights[4] = {
 		0.299, 0.587 / 2, 0.587 / 2, 0.114
 	};
 
-	double total = 0.0;
+	uint64_t population = 0;
+
+	for (unsigned int row = 0; row < rows; row++) {
+		for (unsigned int col = 0; col < columns; col++) {
+			const exynos_ispfe_stats_ae_region &region =
+				ae.regions[row * EXYNOS_ISPFE_STATS_COLUMNS + col];
+			double luma = 0.0;
+			double weight = 0.0;
+
+			for (unsigned int c = 0; c < 4; c++) {
+				if (!region.usable_count[c])
+					continue;
+
+				luma += kWeights[c] *
+					static_cast<double>(region.sum[c]) /
+					region.usable_count[c];
+				weight += kWeights[c];
+				population += region.usable_count[c];
+			}
+
+			if (weight > 0.0)
+				means_[static_cast<size_t>(row) * columns + col] =
+					luma / weight;
+		}
+	}
+
+	return population != 0;
+}
+
+/*
+ * What the weighted mean would be if this much more gain were applied, as a
+ * fraction of full scale. AgcMeanLuminance asks this repeatedly while it
+ * searches, so it has to be cheap and it has to saturate.
+ *
+ * **The saturation point is a reading rather than a fact.** `gridFullScale` is
+ * a normalisation: 9.5% of a normally exposed frame's samples sit above it, so
+ * it is not where the data clips. Only its product with the luminance target,
+ * about 5,570 grid units, has ever been judged on a picture. Saturating here at
+ * a number that is too low makes this over-predict how much a highlight will
+ * clip and so under-expose; the histogram would be the place to measure the
+ * real one, and it does not carry the scale to do it -- `luma_offset` is zero
+ * and `luma_norm` is the coefficients' Q-format rather than a scale.
+ */
+double Agc::estimateLuminance(const double gain) const
+{
+	double sum = 0.0;
 	double weight = 0.0;
 
-	for (unsigned int c = 0; c < 4; c++) {
-		if (counts[c] <= 0.0)
-			continue;
-
-		total += kWeights[c] * sums[c] / counts[c];
-		weight += kWeights[c];
+	for (const auto &[i, mean] : utils::enumerate(means_)) {
+		sum += std::min(mean * gain, fullScale_) * weights_[i];
+		weight += weights_[i];
 	}
 
 	if (weight <= 0.0)
-		return -1.0;
+		return 0.0;
 
-	/*
-	 * The counts are what the metering thresholds decide, and reporting
-	 * them is what makes a threshold sweep a measurement: at a saturation
-	 * threshold T, `saturated` is how many samples of the frame sit above
-	 * T, so sweeping T walks the frame's cumulative distribution one
-	 * capture at a time.
-	 */
-	LOG(ExynosBECoreAgc, Debug)
-		<< "Grid mean " << (total / weight) << " units, mode " << mode_
-		<< "; red " << saturated[0] << " saturated, " << dark[0]
-		<< " dark of " << (static_cast<uint64_t>(rows) * columns * 729);
+	return sum / weight / fullScale_;
+}
 
-	return total / weight / fullScale_;
+void Agc::queueRequest([[maybe_unused]] IPAContext &context,
+		       [[maybe_unused]] const uint32_t frame,
+		       IPAFrameContext &frameContext,
+		       const ControlList &controls)
+{
+	IPAActiveState &state = context.activeState;
+
+	const auto &metering = controls.get(controls::AeMeteringMode);
+	if (metering)
+		state.agc.meteringMode = *metering;
+
+	const auto &constraint = controls.get(controls::AeConstraintMode);
+	if (constraint)
+		state.agc.constraintMode = *constraint;
+
+	const auto &exposure = controls.get(controls::AeExposureMode);
+	if (exposure)
+		state.agc.exposureMode = *exposure;
+
+	frameContext.agc.meteringMode = state.agc.meteringMode;
+	frameContext.agc.constraintMode = state.agc.constraintMode;
+	frameContext.agc.exposureMode = state.agc.exposureMode;
+}
+
+void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+		  IPAFrameContext &frameContext,
+		  [[maybe_unused]] ExynosBECoreParams *params)
+{
+	frameContext.agc.exposure = context.activeState.agc.exposure;
+	frameContext.agc.gainCode = context.activeState.agc.gainCode;
 }
 
 void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
@@ -290,59 +329,21 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	if (!stats || !(stats->stats_type & EXYNOS_ISPFE_STATS_AE))
 		return;
 
-	/*
-	 * The histogram, which the exposure loop does not use yet: what it is
-	 * for is the quantile constraints libipa's AgcMeanLuminance applies,
-	 * and adopting that is a separate step. Reported so that the decode is
-	 * checkable against a picture -- a distribution whose quantiles do not
-	 * move with the exposure would not be one.
-	 */
-	if (stats->stats_type & EXYNOS_ISPFE_STATS_HISTOGRAM) {
-		const exynos_ispfe_stats_histogram &h = stats->histogram;
-		const uint32_t *bins = h.bins[EXYNOS_ISPFE_HISTOGRAM_LUMA];
-		uint64_t total = h.total[EXYNOS_ISPFE_HISTOGRAM_LUMA];
-		uint64_t seen = 0;
-		unsigned int q[3] = {};
-		unsigned int at = 0;
-		static constexpr double kQuantiles[3] = { 0.5, 0.9, 0.99 };
-
-		for (unsigned int b = 0; b < EXYNOS_ISPFE_HISTOGRAM_BINS; b++) {
-			seen += bins[b];
-			while (at < 3 && total &&
-			       seen >= static_cast<uint64_t>(kQuantiles[at] * total))
-				q[at++] = b;
-		}
-
-		LOG(ExynosBECoreAgc, Debug)
-			<< "Luma histogram " << total << " samples, median bin "
-			<< q[0] << ", p90 " << q[1] << ", p99 " << q[2]
-			<< " of " << EXYNOS_ISPFE_HISTOGRAM_BINS;
-	}
-
-	double luma = meter(stats->ae);
-	if (luma < 0.0)
+	mode_ = frameContext.agc.meteringMode;
+	if (!meter(stats->ae))
 		return;
 
 	/*
 	 * **A relative luminance above one is not a measurement**, and refusing
-	 * it is what stops this loop eating itself.
+	 * it is what stops this loop eating itself. The quantity is a mean
+	 * sample over the grid's own full scale and cannot exceed one; a
+	 * reading above that means the buffer does not describe a frame.
 	 *
-	 * The quantity is a mean sample over the grid's own full scale, so it
-	 * cannot exceed one. The first statistics buffers of a stream report
-	 * means two to three orders of magnitude above it -- their counts are
-	 * exactly right and their sums are far past what the data width can
-	 * hold -- and a loop that believes them cuts the exposure by a third
-	 * every frame until it reaches the floor, where the readings are worst
-	 * and it can never climb out.
-	 *
-	 * That is a **one-way trap**, and it is what "the camera goes black
-	 * sometimes" was: it survives restarting the application, and setting
-	 * the exposure back by hand recovers it instantly.
-	 *
-	 * Holding still is the right answer to an impossible reading. The
-	 * exposure stays where it was and the log says why, instead of the
-	 * picture going black for a reason nothing reports.
+	 * It has not fired since the grid's sums were read as the signed values
+	 * they are, and it stays because a reading above full scale is still
+	 * not a measurement whatever produced it.
 	 */
+	double luma = estimateLuminance(1.0);
 	if (luma > 1.0) {
 		LOG(ExynosBECoreAgc, Warning)
 			<< "Grid reports a relative luminance of " << luma
@@ -350,95 +351,78 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		return;
 	}
 
-	/*
-	 * How far this frame sits from an 18% grey card is the fourth term of
-	 * the brightness value the colour table is indexed by, so it is kept
-	 * whether or not the loop runs.
-	 */
 	context.activeState.agc.luma = luma;
 	frameContext.agc.luma = luma;
 
 	if (!enabled_)
 		return;
-	if (luma <= 0.0)
-		luma = 1.0 / fullScale_;
-
-	const IPASessionConfiguration &config = context.configuration;
 
 	/*
-	 * Step against where the sensor actually was for the frame these
-	 * statistics describe, rather than where this last asked it to be.
+	 * The constraints' half of the answer. Only the bins the hardware was
+	 * configured for are populated -- the buffer's stride is twice that --
+	 * and the count matters rather than merely tidying: the constraint
+	 * arithmetic is `target * bins / interQuantileMean`, so passing the
+	 * stride would scale every constraint by the ratio.
 	 */
-	int32_t was = frameContext.sensor.exposure;
-	double gain = context.camHelper->gain(frameContext.sensor.gainCode);
-
-	double want = target_ / luma;
-	want = 1.0 + (want - 1.0) * damping_;
-
-	/*
-	 * Exposure first and gain second, which is the ordinary preference:
-	 * time costs motion blur and gain costs noise, and a still scene would
-	 * rather have the blur. Gain only moves once exposure is against a
-	 * limit, and it moves in *gain* rather than in the code that carries
-	 * it -- the sensor helper is the conversion.
-	 */
-	double exposure = was * want;
-
-	if (exposure > config.sensor.maxExposure) {
-		gain *= exposure / config.sensor.maxExposure;
-		exposure = config.sensor.maxExposure;
-	} else if (exposure < config.sensor.minExposure) {
-		gain *= exposure / config.sensor.minExposure;
-		exposure = config.sensor.minExposure;
+	if (!(stats->stats_type & EXYNOS_ISPFE_STATS_HISTOGRAM)) {
+		LOG(ExynosBECoreAgc, Warning)
+			<< "No histogram in these statistics; holding the exposure";
+		return;
 	}
 
-	context.activeState.agc.exposure =
-		std::clamp<int32_t>(std::lround(exposure), config.sensor.minExposure,
-				    config.sensor.maxExposure);
-	context.activeState.agc.gainCode =
-		std::clamp<int32_t>(context.camHelper->gainCode(gain),
-				    config.sensor.minGainCode,
-				    config.sensor.maxGainCode);
+	const exynos_ispfe_stats_histogram &h = stats->histogram;
+	unsigned int bins = std::min<unsigned int>(1U << (h.bins_log2 & 0x1f),
+						   EXYNOS_ISPFE_HISTOGRAM_BINS);
+
+	Histogram hist(Span<const uint32_t>(h.bins[EXYNOS_ISPFE_HISTOGRAM_LUMA],
+					    bins));
+
+	/*
+	 * **An empty or unpopulated histogram is fatal downstream, not merely
+	 * useless.** `Histogram::quantile()` computes its last bin as
+	 * `cumulative_.size() - 2`, which underflows to `0xffffffff` on a
+	 * default-constructed one and binary-searches out of bounds; and a
+	 * histogram whose bins are all zero divides zero by zero in
+	 * `interQuantileMean()` and returns a NaN gain. Neither is checked
+	 * there, so it is checked here -- this crashed the IPA before it was.
+	 */
+	if (!hist.bins() || !hist.total()) {
+		LOG(ExynosBECoreAgc, Warning)
+			<< "Histogram has " << hist.bins() << " bins and "
+			<< hist.total() << " samples; holding the exposure";
+		return;
+	}
+
+	/*
+	 * What the frame these statistics describe was actually exposed at,
+	 * which is what the search starts from.
+	 */
+	utils::Duration exposureTime =
+		context.configuration.sensor.lineDuration *
+		frameContext.sensor.exposure;
+	double analogueGain = context.camHelper->gain(frameContext.sensor.gainCode);
+
+	auto [newExposureTime, aGain, qGain, dGain] =
+		calculateNewEv(frameContext.agc.constraintMode,
+			       frameContext.agc.exposureMode, hist,
+			       exposureTime * analogueGain);
+
+	context.activeState.agc.exposure = std::clamp<int32_t>(
+		std::lround(newExposureTime /
+			    context.configuration.sensor.lineDuration),
+		context.configuration.sensor.minExposure,
+		context.configuration.sensor.maxExposure);
+	context.activeState.agc.gainCode = std::clamp<int32_t>(
+		context.camHelper->gainCode(aGain),
+		context.configuration.sensor.minGainCode,
+		context.configuration.sensor.maxGainCode);
 
 	LOG(ExynosBECoreAgc, Debug)
-		<< "Luma " << luma << " -> exposure "
-		<< context.activeState.agc.exposure << " gain "
-		<< context.camHelper->gain(context.activeState.agc.gainCode)
-		<< "x (code " << context.activeState.agc.gainCode << ")";
-}
-
-/*
- * What this frame is being asked to expose at.  It reaches the sensor from the
- * module shell rather than from here, the way rkisp1 does it, because the
- * request that carries it is the shell's to know.
- *
- * **No metadata is emitted here on purpose.**  `ExposureTime` and
- * `AnalogueGain` describe what a frame was *taken* at, and this is what it is
- * being *asked* for -- the sensor applies it two frames later.  The handler
- * knows the true answer, from the DelayedControls it already keeps, at the
- * moment the image buffer arrives.  Reporting a request as a measurement would
- * be wrong by exactly the delay that machinery exists to account for.
- */
-void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
-		  IPAFrameContext &frameContext,
-		  [[maybe_unused]] ExynosBECoreParams *params)
-{
-	frameContext.agc.exposure = context.activeState.agc.exposure;
-	frameContext.agc.gainCode = context.activeState.agc.gainCode;
-}
-
-/*
- * The metering mode, which is the application's to choose and this IPA's only
- * per-request control so far.
- */
-void Agc::queueRequest([[maybe_unused]] IPAContext &context,
-		       [[maybe_unused]] const uint32_t frame,
-		       [[maybe_unused]] IPAFrameContext &frameContext,
-		       const ControlList &controls)
-{
-	const auto &mode = controls.get(controls::AeMeteringMode);
-	if (mode)
-		mode_ = *mode;
+		<< "Luma " << luma << " over " << hist.bins() << " bins, mode "
+		<< frameContext.agc.meteringMode << " -> exposure "
+		<< context.activeState.agc.exposure << " gain " << aGain
+		<< "x (code " << context.activeState.agc.gainCode
+		<< "), quantization " << qGain << " digital " << dGain;
 }
 
 REGISTER_IPA_ALGORITHM(Agc, "Agc")
