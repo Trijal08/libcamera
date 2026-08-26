@@ -61,12 +61,16 @@ tone_curve:
 # The lens shading gain grid: 25 rows of 33 columns of four unsigned
 # Q12 gains, R, Gr, Gb and B, interpolated across the whole frame.
 #
-# From research/data/camera-apex-config/leshen-uw-profile.json, which is the **golden module's**
-# factory calibration rather than this unit's.  The vendor stack
-# programs a measurably different table -- 4.88x at the red corner
-# where this gives 6.44x -- and the gap is the per-unit calibration
-# nothing here has.  So this corrects the right shape by too much,
-# and it is still much closer than the driver's unity default.
+# From research/data/camera-apex-config/leshen-uw-profile.json, the golden module's factory
+# calibration: the module's measured response, inverted.  It carries
+# the luminance profile, which is the large term -- a factor of six.
+#
+# It is **static where the vendor's is adaptive**.  The vendor selects
+# a tint grid by exposure, LED, brightness and colour temperature,
+# refines it per frame from the front end's own LSC statistics, and
+# applies it through a hardware strength ramp.  This corrects the
+# shape and not the scene, which is why a captured vendor table is
+# not something to check this against.
 #
 # This is the only stage in the graph that corrects shading, and it
 # is upstream of the exposure statistics, so changing it moves them.
