@@ -91,6 +91,7 @@ public:
  */
 enum class ISPFEBlocks : uint16_t {
 	WhiteBalance,
+	Metering,
 	LensShading,
 };
 
@@ -105,6 +106,13 @@ struct ispfe_block_type<ISPFEBlocks::WhiteBalance> {
 	using type = struct exynos_ispfe_params_white_balance;
 	static constexpr exynos_ispfe_params_block_type blockType =
 		exynos_ispfe_params_block_type::EXYNOS_ISPFE_PARAM_BLOCK_WHITE_BALANCE;
+};
+
+template<>
+struct ispfe_block_type<ISPFEBlocks::Metering> {
+	using type = struct exynos_ispfe_params_metering;
+	static constexpr exynos_ispfe_params_block_type blockType =
+		exynos_ispfe_params_block_type::EXYNOS_ISPFE_PARAM_BLOCK_METERING;
 };
 
 template<>

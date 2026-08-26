@@ -6,4 +6,5 @@ exynos_becore_ipa_algorithms = files([
     'ccm.cpp',
     'gamma.cpp',
     'lsc.cpp',
+    'metering.cpp',
 ])
