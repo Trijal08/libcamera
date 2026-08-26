@@ -300,13 +300,43 @@ void Agc::queueRequest([[maybe_unused]] IPAContext &context,
 	if (metering)
 		state.agc.meteringMode = *metering;
 
+	/*
+	 * **A mode nothing registered is not merely ignored downstream**, and
+	 * both of these are reachable from an application: libcamera validates
+	 * that a control exists for the camera, not that its value is one the
+	 * control's own ControlInfo lists.
+	 *
+	 * `calculateNewEv()` looks the exposure helper up with `at()`, which
+	 * throws where nothing registered one -- and this runs in the IPA's own
+	 * process, so that is the camera vanishing rather than an error return.
+	 * The constraint side is quieter and no better: `constraintClampGain()`
+	 * subscripts its map, which inserts an empty constraint set and then
+	 * meters the frame against no constraint at all.
+	 *
+	 * The metering mode needs no such check because an unknown value there
+	 * is *defined*: buildWeights() has a default and meters the frame flat.
+	 */
 	const auto &constraint = controls.get(controls::AeConstraintMode);
-	if (constraint)
-		state.agc.constraintMode = *constraint;
+	if (constraint) {
+		if (constraintModes().count(*constraint))
+			state.agc.constraintMode = *constraint;
+		else
+			LOG(ExynosBECoreAgc, Warning)
+				<< "No constraint mode " << *constraint
+				<< " in the tuning file; keeping "
+				<< state.agc.constraintMode;
+	}
 
 	const auto &exposure = controls.get(controls::AeExposureMode);
-	if (exposure)
-		state.agc.exposureMode = *exposure;
+	if (exposure) {
+		if (exposureModeHelpers().count(*exposure))
+			state.agc.exposureMode = *exposure;
+		else
+			LOG(ExynosBECoreAgc, Warning)
+				<< "No exposure mode " << *exposure
+				<< " in the tuning file; keeping "
+				<< state.agc.exposureMode;
+	}
 
 	frameContext.agc.meteringMode = state.agc.meteringMode;
 	frameContext.agc.constraintMode = state.agc.constraintMode;
