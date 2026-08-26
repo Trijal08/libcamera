@@ -113,6 +113,11 @@ private:
 	/* The last frame prepare() ran for, which is what the statistics get. */
 	uint32_t frame_ = 0;
 	bool haveFrame_ = false;
+
+	/* What was last written to the sensor, so that nothing is rewritten. */
+	int32_t sentExposure_ = 0;
+	int32_t sentGainCode_ = 0;
+	bool haveSent_ = false;
 };
 
 IPAExynosBECore::IPAExynosBECore()
@@ -189,6 +194,7 @@ int IPAExynosBECore::start()
 {
 	context_.frameContexts.clear();
 	haveFrame_ = false;
+	haveSent_ = false;
 
 	return 0;
 }
@@ -390,14 +396,34 @@ void IPAExynosBECore::processStats([[maybe_unused]] uint32_t request,
 	setControls();
 }
 
+/*
+ * The sensor is written only when the exposure loop actually moved.
+ *
+ * Pushing the same pair every frame is not harmless: it is what makes an
+ * algorithm that has decided to stop deciding -- the AGC held by its own
+ * plausibility check, or switched off for a measurement -- keep driving the
+ * sensor anyway, so an exposure set from outside is overwritten on the next
+ * statistics buffer and the sweep that was supposed to measure something
+ * measures nothing.
+ */
 void IPAExynosBECore::setControls()
 {
+	const IPAActiveState &state = context_.activeState;
+
+	if (haveSent_ && state.agc.exposure == sentExposure_ &&
+	    state.agc.gainCode == sentGainCode_)
+		return;
+
 	ControlList step(context_.sensorControls);
 
-	step.set(V4L2_CID_EXPOSURE, context_.activeState.agc.exposure);
-	step.set(V4L2_CID_ANALOGUE_GAIN, context_.activeState.agc.gainCode);
+	step.set(V4L2_CID_EXPOSURE, state.agc.exposure);
+	step.set(V4L2_CID_ANALOGUE_GAIN, state.agc.gainCode);
 
 	setSensorControls.emit(step);
+
+	sentExposure_ = state.agc.exposure;
+	sentGainCode_ = state.agc.gainCode;
+	haveSent_ = true;
 }
 
 } /* namespace ipa::exynos_becore */
