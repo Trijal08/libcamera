@@ -1,0 +1,148 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Copyright (C) 2026, Steffen Deusch
+ *
+ * Google zumapro BE-core IPA context
+ */
+
+#pragma once
+
+#include <array>
+#include <memory>
+#include <stdint.h>
+
+#include <linux/media/samsung/exynos-becore-config.h>
+#include <linux/media/samsung/exynos-ispfe-config.h>
+
+#include <libcamera/base/utils.h>
+
+#include <libcamera/controls.h>
+#include <libcamera/geometry.h>
+
+#include <libipa/camera_sensor_helper.h>
+#include <libipa/fc_queue.h>
+
+namespace libcamera {
+
+namespace ipa::exynos_becore {
+
+using Matrix = std::array<int16_t, EXYNOS_BECORE_CCM_COEFFICIENTS>;
+using WhiteBalanceGains = std::array<uint32_t, EXYNOS_ISPFE_WB_GAINS>;
+
+/*
+ * What one configuration of the graph fixed, and what therefore cannot change
+ * until the next one. Everything here is read from the sensor or the tuning
+ * file rather than decided by an algorithm.
+ */
+struct IPASessionConfiguration {
+	struct {
+		utils::Duration lineDuration;
+		int32_t minExposure;
+		int32_t maxExposure;
+		int32_t defExposure;
+		int32_t minGainCode;
+		int32_t maxGainCode;
+		int32_t defGainCode;
+	} sensor;
+
+	/*
+	 * The two numbers the APEX brightness value needs that no control
+	 * carries. They come from the colour matrices' own tuning node, because
+	 * indexing that table is the only thing either of them is for.
+	 */
+	struct {
+		double aperture;
+		double baseIso;
+	} lens;
+
+	/*
+	 * A raw stream runs the front end and nothing else -- no back-end
+	 * parameters buffer exists for it, and today no statistics are queued
+	 * either. Algorithms that only reach the back end sit out.
+	 */
+	bool raw;
+};
+
+/*
+ * What the loops currently believe, carried between frames. An algorithm reads
+ * this to start from where it left off and writes it so the next frame does
+ * too; what a *particular* frame was given is in its frame context instead.
+ */
+struct IPAActiveState {
+	struct {
+		int32_t exposure;
+		int32_t gainCode;
+		double luma;
+	} agc;
+
+	struct {
+		WhiteBalanceGains gains;
+		double colourTemperature;
+	} awb;
+
+	struct {
+		Matrix matrix;
+	} ccm;
+};
+
+/*
+ * One frame's own state.
+ *
+ * `sensor` is what the frame was *taken* at, which is not what the loops have
+ * since asked for -- the difference is the whole reason this queue exists.
+ */
+struct IPAFrameContext : public FrameContext {
+	struct {
+		int32_t exposure;
+		int32_t gainCode;
+	} sensor;
+
+	struct {
+		double luma;
+		int32_t exposure;
+		int32_t gainCode;
+	} agc;
+
+	struct {
+		WhiteBalanceGains gains;
+		double colourTemperature;
+	} awb;
+
+	struct {
+		Matrix matrix;
+	} ccm;
+};
+
+struct IPAContext {
+	IPAContext(unsigned int frameContextSize)
+		: frameContexts(frameContextSize)
+	{
+	}
+
+	IPASessionConfiguration configuration;
+	IPAActiveState activeState;
+
+	FCQueue<IPAFrameContext> frameContexts;
+
+	/*
+	 * The sensor's gain law, which is what turns a gain into the code the
+	 * control takes. Without it an AGC multiplies a *code* by a ratio, and
+	 * on this sensor that is not gain at all -- code 1 times 1.25 is code
+	 * 1, so the loop cannot leave the bottom of the range.
+	 */
+	std::unique_ptr<CameraSensorHelper> camHelper;
+
+	/*
+	 * The sensor's own control map, kept because a ControlList sent back to
+	 * it has to be built over *its* ids: a list built over libcamera's
+	 * control ids and filled with V4L2 CIDs asserts on the first read.
+	 */
+	ControlInfoMap sensorControls;
+
+	/* What the algorithms advertise to the application. */
+	ControlInfoMap::Map ctrlMap;
+};
+
+} /* namespace ipa::exynos_becore */
+
+} /* namespace libcamera */

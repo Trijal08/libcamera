@@ -28,5 +28,6 @@ interface IPAExynosBECoreInterface {
 interface IPAExynosBECoreEventInterface {
 	paramsComputed(uint32 request, uint32 bytesused,
 		       uint32 frontEndBytesused);
+	metadataReady(uint32 request, libcamera.ControlList metadata);
 	setSensorControls(libcamera.ControlList sensorControls);
 };

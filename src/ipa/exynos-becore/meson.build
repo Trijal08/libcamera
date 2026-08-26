@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: CC0-1.0
 
+subdir('algorithms')
 subdir('data')
 
 ipa_name = 'ipa_exynos_becore'
@@ -7,6 +8,8 @@ ipa_name = 'ipa_exynos_becore'
 exynos_becore_ipa_sources = files([
     'exynos-becore.cpp',
 ])
+
+exynos_becore_ipa_sources += exynos_becore_ipa_algorithms
 
 mod = shared_module(ipa_name,
                     exynos_becore_ipa_sources,
