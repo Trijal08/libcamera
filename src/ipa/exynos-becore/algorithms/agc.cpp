@@ -144,7 +144,10 @@ double Agc::meter(const exynos_ispfe_stats_ae &ae) const
 		return -1.0;
 
 	LOG(ExynosBECoreAgc, Debug)
-		<< "Grid mean " << (total / weight) << " units";
+		<< "Grid mean " << (total / weight) << " units, sums "
+		<< sums[0] << "/" << sums[1] << "/" << sums[2] << "/" << sums[3]
+		<< ", counts " << counts[0] << "/" << counts[1] << "/"
+		<< counts[2] << "/" << counts[3];
 
 	return total / weight / fullScale_;
 }
@@ -160,6 +163,33 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	double luma = meter(stats->ae);
 	if (luma < 0.0)
 		return;
+
+	/*
+	 * **A relative luminance above one is not a measurement**, and refusing
+	 * it is what stops this loop eating itself.
+	 *
+	 * The quantity is a mean sample over the grid's own full scale, so it
+	 * cannot exceed one. The first statistics buffers of a stream report
+	 * means two to three orders of magnitude above it -- their counts are
+	 * exactly right and their sums are far past what the data width can
+	 * hold -- and a loop that believes them cuts the exposure by a third
+	 * every frame until it reaches the floor, where the readings are worst
+	 * and it can never climb out.
+	 *
+	 * That is a **one-way trap**, and it is what "the camera goes black
+	 * sometimes" was: it survives restarting the application, and setting
+	 * the exposure back by hand recovers it instantly.
+	 *
+	 * Holding still is the right answer to an impossible reading. The
+	 * exposure stays where it was and the log says why, instead of the
+	 * picture going black for a reason nothing reports.
+	 */
+	if (luma > 1.0) {
+		LOG(ExynosBECoreAgc, Warning)
+			<< "Grid reports a relative luminance of " << luma
+			<< ", which is above full scale; holding the exposure";
+		return;
+	}
 
 	/*
 	 * How far this frame sits from an 18% grey card is the fourth term of
