@@ -489,7 +489,6 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 	raw_ = cfg.pixelFormat == formats::SRGGB10;
 
 	const PixelFormat wanted = raw_ ? formats::SRGGB10 : formats::NV21;
-	const Size size = raw_ ? data_->rawSize() : data_->outputSize();
 
 	if (cfg.pixelFormat != wanted) {
 		cfg.pixelFormat = wanted;
@@ -497,12 +496,18 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 	}
 
 	/*
-	 * One size per path, and it is the hardware's. Adjusting rather than
-	 * refusing is what lets an application ask for what it wants and be
-	 * told what it gets, which is the whole point of validate().
+	 * The raw path has exactly one size, because it is the sensor's readout
+	 * and the front end runs a program captured for it. The processed path
+	 * does not: MCSC's scaler takes a range, so a requested size is carried
+	 * through to the node and whatever the node clamps it to is the answer.
+	 *
+	 * Delegating the clamp rather than repeating its rule here is the point.
+	 * The bounds are the driver's -- it will not upscale past the chain, and
+	 * both extents are even -- and a second copy of them in userspace would
+	 * be a copy to keep in step.
 	 */
-	if (cfg.size != size) {
-		cfg.size = size;
+	if (raw_ && cfg.size != data_->rawSize()) {
+		cfg.size = data_->rawSize();
 		status = Adjusted;
 	}
 
@@ -519,6 +524,11 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 
 	if (dev->tryFormat(&format))
 		return Invalid;
+
+	if (cfg.size != format.size) {
+		cfg.size = format.size;
+		status = Adjusted;
+	}
 
 	cfg.stride = format.planes[0].bpl;
 	cfg.frameSize = format.planes[0].size;
@@ -556,8 +566,27 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
 	const PixelFormat pixelFormat = raw ? formats::SRGGB10 : formats::NV21;
 	const Size size = raw ? data->rawSize() : data->outputSize();
 
+	/*
+	 * What the node says it takes, rather than the one size it happens to
+	 * be set to. The raw node really does offer one; the processed node
+	 * enumerates the scaler's range, and reporting it is what lets an
+	 * application pick a size instead of being handed one.
+	 */
+	V4L2VideoDevice *dev = raw ? data->raw_.get() : data->output_.get();
+	std::vector<SizeRange> ranges;
+
+	for (const auto &[fourcc, sizes] : dev->formats()) {
+		if (fourcc != dev->toV4L2PixelFormat(pixelFormat))
+			continue;
+		ranges = sizes;
+		break;
+	}
+
+	if (ranges.empty())
+		ranges = { SizeRange{ size } };
+
 	std::map<PixelFormat, std::vector<SizeRange>> formats{
-		{ pixelFormat, { SizeRange{ size } } },
+		{ pixelFormat, ranges },
 	};
 
 	StreamConfiguration cfg(StreamFormats{ formats });
