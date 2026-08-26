@@ -11,6 +11,9 @@
 
 #include <libcamera/control_ids.h>
 
+#include <libipa/agc_mean_luminance.h>
+#include <libipa/histogram.h>
+
 #include "algorithm.h"
 
 namespace libcamera {
@@ -19,7 +22,7 @@ namespace ipa::exynos_becore {
 
 namespace algorithms {
 
-class Agc : public Algorithm
+class Agc : public Algorithm, public AgcMeanLuminance
 {
 public:
 	Agc() = default;
@@ -27,6 +30,9 @@ public:
 
 	int init(IPAContext &context, const ValueNode &tuningData) override;
 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+	void queueRequest(IPAContext &context, const uint32_t frame,
+			  IPAFrameContext &frameContext,
+			  const ControlList &controls) override;
 	void prepare(IPAContext &context, const uint32_t frame,
 		     IPAFrameContext &frameContext,
 		     ExynosBECoreParams *params) override;
@@ -35,28 +41,26 @@ public:
 		     const exynos_ispfe_stats_buffer *stats,
 		     ControlList &metadata) override;
 
-	void queueRequest(IPAContext &context, const uint32_t frame,
-			  IPAFrameContext &frameContext,
-			  const ControlList &controls) override;
-
 private:
-	double meter(const exynos_ispfe_stats_ae &ae) const;
+	double estimateLuminance(const double gain) const override;
+
+	bool meter(const exynos_ispfe_stats_ae &ae);
 	void buildWeights(unsigned int rows, unsigned int columns) const;
 	void registerControls(IPAContext &context) const;
 
 	/*
-	 * A weight per metering region, rebuilt when the mode or the grid
-	 * changes. Mutable because metering is logically const and this is a
-	 * cache of what the mode means at this grid size.
+	 * The per-region luma of the frame the statistics describe, in grid
+	 * units, and the weight of each. estimateLuminance() is the only reader
+	 * and it is asked repeatedly with different gains, so both are held
+	 * rather than recomputed.
 	 */
+	std::vector<double> means_;
 	mutable std::vector<double> weights_;
 	mutable unsigned int weightRows_ = 0;
 	mutable unsigned int weightColumns_ = 0;
 	mutable int32_t weightMode_ = -1;
 
 	int32_t mode_ = controls::MeteringMatrix;
-	double target_ = 0.34;
-	double damping_ = 0.35;
 	double fullScale_ = 16383.0;
 	bool enabled_ = true;
 };
