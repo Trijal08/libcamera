@@ -23,6 +23,34 @@ algorithms:
       damping: 0.35
       gridFullScale: 16383
 
+  # What the two statistics grids count.  Both **exclude** samples rather than
+  # clamping them, so these four thresholds decide what every number in the
+  # statistics buffer is a mean *of*.
+  #
+  # The values here are the vendor's own, and that is a decision rather than a
+  # placeholder.  Sweeping `ae.saturation` and watching the counts walks the
+  # frame's cumulative distribution one capture at a time, and what it says is
+  # that **the threshold field is narrower than the data**: at 32767, the
+  # largest a signed sixteen-bit field holds, 0.58% of a normally exposed frame
+  # is still above it.  So the shipped value is already the highest exclusion
+  # this hardware can express, and lowering it trades mean accuracy for earlier
+  # highlight warning -- a judgement to make on a picture, not from a sweep.
+  #
+  # The white balance grid's luma weights and window are carried unchanged
+  # because a parameters block is not a partial update: choosing one field
+  # means stating all of them.  Moving them was measured to change nothing this
+  # interface exposes.
+  - Metering:
+      awb:
+        saturation: 32256
+        dark: 0
+      ae:
+        saturation: 32767
+        dark: -32768
+      awb_luma_coeff: [ 0, 0, 0, 256 ]
+      awb_luma_window: [ 0, 65535 ]
+      awb_diff_coring: 0
+
   # Auto white balance: grey world over the front end's grid, which
   # is metered *before* the gains, so what it reports is the
   # illuminant itself rather than a residual error in a correction.
