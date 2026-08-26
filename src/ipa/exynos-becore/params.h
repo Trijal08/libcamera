@@ -37,6 +37,7 @@ enum class BECoreBlocks : uint16_t {
 	Yuvnr,
 	ByrDns,
 	Dmsc,
+	LtmToneAdjust,
 };
 
 namespace details {
@@ -61,6 +62,7 @@ BECORE_DEFINE_BLOCK_TYPE(Sharpen,	sharpen,	BLOCK_SHARPEN);
 BECORE_DEFINE_BLOCK_TYPE(Yuvnr,		yuvnr,		BLOCK_YUVNR);
 BECORE_DEFINE_BLOCK_TYPE(ByrDns,	byr_dns,	BLOCK_BYR_DNS);
 BECORE_DEFINE_BLOCK_TYPE(Dmsc,		dmsc,		BLOCK_DMSC);
+BECORE_DEFINE_BLOCK_TYPE(LtmToneAdjust,	ltm_tone_adjust, BLOCK_LTM_TONE_ADJUST);
 
 struct param_traits {
 	using id_type = BECoreBlocks;
