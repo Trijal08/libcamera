@@ -330,7 +330,20 @@ int ExynosBECoreCameraData::loadIPA()
 	ipa_->paramsComputed.connect(this, &ExynosBECoreCameraData::paramsComputed);
 	ipa_->setSensorControls.connect(this, &ExynosBECoreCameraData::setSensorControls);
 
-	return ipa_->init(IPASettings{ "", sensor_->model() });
+	/*
+	 * The values this camera was calibrated with live in a tuning file
+	 * rather than in the kernel, which is ADR 0009's boundary: the driver
+	 * describes the hardware and defaults every block to an identity or a
+	 * bypass, so everything that makes a frame look like a photograph
+	 * comes from here. A sensor with no file of its own falls back to one
+	 * that carries nothing, so an uncalibrated camera renders through the
+	 * driver's identity rather than through another camera's values.
+	 */
+	std::string tuningFile =
+		ipa_->configurationFile(sensor_->model() + ".yaml",
+					"uncalibrated.yaml");
+
+	return ipa_->init(IPASettings{ tuningFile, sensor_->model() });
 }
 
 /*
