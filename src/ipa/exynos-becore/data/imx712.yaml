@@ -351,3 +351,242 @@ lens_shading:
       17466, 16029, 16171, 15181, 18815, 17218, 17409, 16371, 20390, 18597, 18853, 17763, 22242, 20254, 20515, 19339,
       24464, 22237, 22498, 21221
     ]
+
+# The colour correction matrices, as a table over scene brightness
+# and colour temperature.
+#
+# From research/data/camera-apex-config/leshen-uw-profile.json, the vendor's own
+# tuning for this camera.  Both axes overlap, and both are listed
+# from the bottom up: a scan stops on the first entry containing the
+# value, blends towards the next one if that contains it too, and
+# clamps at either end.  That is `ghawb::FindIndexInOverlapRange`
+# and the two `CCMSelectionImpl::SelectCCMBy*` walks above it.
+#
+# The brightest band carries daylight regions only.  A warm
+# illuminant there does **not** fall through to a dimmer band -- the
+# search clamps inside the band it is in -- and that is a don't-care
+# corner of the table rather than a rule worth reproducing
+# elsewhere: nothing is lit by a candle at ten stops above grey.
+#
+# The rows of every matrix sum to 1.0, which is what makes it
+# neutral-preserving, and the block's Q11 encode has to keep that
+# exactly -- the driver refuses a buffer whose rows miss 2048.
+colour_matrices:
+  # The two constants the brightness value needs, both from the
+  # phone's own reported camera characteristics.  They live here
+  # rather than in a sensor node because indexing this table is the
+  # only thing either of them is for.
+  #
+  # bv = 2*log2(2.2) + log2(1/t) - log2(0.32 * 50 * gain)
+  #      + log2(luma / 0.18), then max(0, int((bv + 32) * 32)).
+  aperture: 2.2
+  base_iso: 50
+  bands:
+    - bv: [ 730, 860 ]
+      regions:
+        - cct: [ 1500, 2600 ]
+          matrix: [
+               1.422700, -0.230000, -0.192700,
+              -0.461500,  1.326900,  0.134600,
+              -0.265900, -0.296400,  1.562300
+            ]
+        - cct: [ 2400, 3700 ]
+          matrix: [
+               1.464200, -0.206100, -0.258100,
+              -0.280600,  1.048700,  0.231900,
+               0.066100, -0.683000,  1.616900
+            ]
+        - cct: [ 3500, 4700 ]
+          matrix: [
+               1.512400, -0.498100, -0.014300,
+              -0.193500,  1.125200,  0.068300,
+               0.040600, -0.688500,  1.647900
+            ]
+        - cct: [ 4500, 5900 ]
+          matrix: [
+               1.428200, -0.437000,  0.008800,
+              -0.196400,  1.184300,  0.012100,
+              -0.007500, -0.537000,  1.544500
+            ]
+        - cct: [ 5700, 15000 ]
+          matrix: [
+               1.428200, -0.437000,  0.008800,
+              -0.196400,  1.184300,  0.012100,
+              -0.007500, -0.537000,  1.544500
+            ]
+    - bv: [ 825, 915 ]
+      regions:
+        - cct: [ 1500, 2600 ]
+          matrix: [
+               1.407200, -0.153000, -0.254200,
+              -0.519000,  1.387600,  0.131400,
+              -0.243500, -0.543800,  1.787300
+            ]
+        - cct: [ 2400, 3700 ]
+          matrix: [
+               1.669600, -0.358100, -0.311500,
+              -0.307300,  1.277900,  0.029400,
+              -0.043600, -0.589800,  1.633400
+            ]
+        - cct: [ 3500, 4700 ]
+          matrix: [
+               1.512400, -0.498100, -0.014300,
+              -0.193500,  1.125200,  0.068300,
+               0.040600, -0.688500,  1.647900
+            ]
+        - cct: [ 4500, 5900 ]
+          matrix: [
+               1.428200, -0.437000,  0.008800,
+              -0.196400,  1.184300,  0.012100,
+              -0.007500, -0.537000,  1.544500
+            ]
+        - cct: [ 5700, 15000 ]
+          matrix: [
+               1.428200, -0.437000,  0.008800,
+              -0.196400,  1.184300,  0.012100,
+              -0.007500, -0.537000,  1.544500
+            ]
+    - bv: [ 885, 990 ]
+      regions:
+        - cct: [ 1500, 2600 ]
+          matrix: [
+               1.753800, -0.434000, -0.319800,
+              -0.472000,  1.430500,  0.041500,
+              -0.342300, -0.924900,  2.267200
+            ]
+        - cct: [ 2400, 3700 ]
+          matrix: [
+               1.894400, -0.470500, -0.423900,
+              -0.307300,  1.277900,  0.029400,
+              -0.122200, -0.924300,  2.046500
+            ]
+        - cct: [ 3500, 4700 ]
+          matrix: [
+               1.512400, -0.498100, -0.014300,
+              -0.193500,  1.125200,  0.068300,
+               0.040600, -0.688500,  1.647900
+            ]
+        - cct: [ 4500, 5900 ]
+          matrix: [
+               1.428200, -0.437000,  0.008800,
+              -0.196400,  1.184300,  0.012100,
+              -0.007500, -0.537000,  1.544500
+            ]
+        - cct: [ 5700, 15000 ]
+          matrix: [
+               1.428200, -0.437000,  0.008800,
+              -0.196400,  1.184300,  0.012100,
+              -0.007500, -0.537000,  1.544500
+            ]
+    - bv: [ 950, 1135 ]
+      regions:
+        - cct: [ 1500, 2600 ]
+          matrix: [
+               1.817800, -0.386700, -0.431100,
+              -0.363400,  1.520200, -0.156800,
+              -0.235600, -0.887000,  2.122600
+            ]
+        - cct: [ 2400, 3700 ]
+          matrix: [
+               1.633900, -0.458000, -0.175900,
+              -0.296600,  1.485900, -0.189300,
+              -0.092600, -0.750900,  1.843500
+            ]
+        - cct: [ 3500, 4700 ]
+          matrix: [
+               1.512700, -0.214800, -0.297900,
+              -0.208600,  1.342500, -0.133900,
+               0.027700, -0.798100,  1.770400
+            ]
+        - cct: [ 4500, 5900 ]
+          matrix: [
+               1.714200, -0.756100,  0.041900,
+              -0.198800,  1.240300, -0.041500,
+               0.030000, -0.777400,  1.747400
+            ]
+        - cct: [ 5700, 15000 ]
+          matrix: [
+               1.714200, -0.756100,  0.041900,
+              -0.198800,  1.240300, -0.041500,
+               0.030000, -0.777400,  1.747400
+            ]
+    - bv: [ 1100, 1250 ]
+      regions:
+        - cct: [ 1500, 2600 ]
+          matrix: [
+               1.817800, -0.386700, -0.431100,
+              -0.363400,  1.520200, -0.156800,
+              -0.235600, -0.887000,  2.122600
+            ]
+        - cct: [ 2400, 3700 ]
+          matrix: [
+               1.633900, -0.458000, -0.175900,
+              -0.296600,  1.485900, -0.189300,
+              -0.092600, -0.750900,  1.843500
+            ]
+        - cct: [ 3500, 4700 ]
+          matrix: [
+               1.512700, -0.214800, -0.297900,
+              -0.208600,  1.342500, -0.133900,
+               0.027700, -0.798100,  1.770400
+            ]
+        - cct: [ 4500, 5900 ]
+          matrix: [
+               1.714200, -0.756100,  0.041900,
+              -0.198800,  1.240300, -0.041500,
+               0.030000, -0.777400,  1.747400
+            ]
+        - cct: [ 5700, 15000 ]
+          matrix: [
+               1.714200, -0.756100,  0.041900,
+              -0.198800,  1.240300, -0.041500,
+               0.030000, -0.777400,  1.747400
+            ]
+    - bv: [ 1200, 1375 ]
+      regions:
+        - cct: [ 4500, 5900 ]
+          matrix: [
+               1.722000, -0.742000,  0.020000,
+              -0.199000,  1.286100, -0.087100,
+               0.038800, -0.780900,  1.742100
+            ]
+        - cct: [ 5700, 15000 ]
+          matrix: [
+               1.722000, -0.742000,  0.020000,
+              -0.199000,  1.286100, -0.087100,
+               0.038800, -0.780900,  1.742100
+            ]
+
+# The calibrated illuminant locus: the raw R/G and B/G a neutral
+# surface produces under each colour temperature, warmest first.
+#
+# The white balance grid is metered before the gains, so what it
+# reports is the illuminant itself; projecting that chromaticity onto
+# this polyline is what turns it into the colour temperature the
+# table above is indexed by.  In log chromaticity, because B/G spans
+# a decade across it.
+#
+# The two ends are table clamps rather than measurements -- 1500 K
+# sits at grid index -1 and 15000 K at 443 of 449 -- so a projection
+# landing on either says only 'past the calibrated range'.
+illuminant_locus:
+  - cct: 1500
+    chromaticity: [ 1.679946, 0.048343 ]
+  - cct: 1800
+    chromaticity: [ 1.429134, 0.142640 ]
+  - cct: 2300
+    chromaticity: [ 1.011114, 0.299135 ]
+  - cct: 2800
+    chromaticity: [ 0.802104, 0.366013 ]
+  - cct: 3800
+    chromaticity: [ 0.598592, 0.433762 ]
+  - cct: 5000
+    chromaticity: [ 0.509409, 0.567236 ]
+  - cct: 6500
+    chromaticity: [ 0.438838, 0.690188 ]
+  - cct: 7500
+    chromaticity: [ 0.413332, 0.741132 ]
+  - cct: 10000
+    chromaticity: [ 0.399218, 1.663272 ]
+  - cct: 15000
+    chromaticity: [ 0.392161, 3.446076 ]
