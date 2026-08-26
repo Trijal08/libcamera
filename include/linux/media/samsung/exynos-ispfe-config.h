@@ -44,6 +44,10 @@ enum exynos_ispfe_stats_version {
  *
  * @EXYNOS_ISPFE_PARAM_BLOCK_WHITE_BALANCE: LMP's white balance gains,
  *	:c:type:`exynos_ispfe_params_white_balance`
+ * @EXYNOS_ISPFE_PARAM_BLOCK_METERING: What the two statistics grids count,
+ *	:c:type:`exynos_ispfe_params_metering`
+ * @EXYNOS_ISPFE_PARAM_BLOCK_LENS_SHADING: The lens shading gain grid,
+ *	:c:type:`exynos_ispfe_params_lens_shading`
  * @EXYNOS_ISPFE_PARAM_BLOCK_SENTINEL: Not a block type; the number of them
  *
  * The front end applies white balance before it meters, so the gains are both
@@ -56,6 +60,8 @@ enum exynos_ispfe_stats_version {
  */
 enum exynos_ispfe_params_block_type {
 	EXYNOS_ISPFE_PARAM_BLOCK_WHITE_BALANCE = 0,
+	EXYNOS_ISPFE_PARAM_BLOCK_METERING,
+	EXYNOS_ISPFE_PARAM_BLOCK_LENS_SHADING,
 	EXYNOS_ISPFE_PARAM_BLOCK_SENTINEL,
 };
 
@@ -70,12 +76,27 @@ enum exynos_ispfe_params_block_type {
 #define EXYNOS_ISPFE_WB_GAIN_ONE		4096
 
 /*
- * The largest gain the hardware can be told about, and it is a reading rather
- * than a choice: defect pixel correction takes the red and blue gains rounded
- * to Q7 into a ten-bit field, so a gain above 1023 * 32 + 15 cannot be
- * described to it. The green gains are not in that path and are held to the
- * same bound anyway, because a white balance whose greens leave the range its
- * red and blue are held to is a mistake rather than a mode.
+ * The largest gain this interface accepts, and it is a **policy** rather than
+ * a hardware limit -- state it as the latter and the next person will believe
+ * the hardware stops here. The white balance field itself is twenty bits, so
+ * the hardware would take a gain of 255.99998, and the vendor's own translator
+ * clamps nothing.
+ *
+ * What this bound is, is the largest gain that can be described to *defect
+ * pixel correction* as well: it takes the red and blue gains in a ten-bit
+ * field, so 1023 * 32 + 15 is the last one that does not saturate there. The
+ * vendor is content to saturate it and go on; this refuses instead, because a
+ * white balance that silently stops correcting defects above a threshold
+ * nobody stated is worse than one that says no. The green gains are not in
+ * that path and are held to the same bound anyway, because a white balance
+ * whose greens leave the range its red and blue are held to is a mistake
+ * rather than a mode.
+ *
+ * The vendor derives its two quantisations independently from one float --
+ * round(gain * 4096) for white balance and round(gain * 128) for defect pixel
+ * correction -- where this derives the second from the first. The two can
+ * differ by one at a rounding boundary, which is exactly where this bound
+ * sits.
  */
 #define EXYNOS_ISPFE_WB_GAIN_MAX		32751
 
@@ -91,12 +112,183 @@ enum exynos_ispfe_params_block_type {
  * %EXYNOS_ISPFE_WB_GAIN_MAX.
  *
  * Disabling this block (%V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) returns the gains to
- * the driver's default rather than switching white balance off: there is no
- * bypass here, and unity gains are a choice like any other.
+ * the driver's default rather than switching white balance off. The stage does
+ * have an enable bit and this interface does not expose it: unity gains are
+ * the same picture, and a block whose disable means two different things --
+ * "put the default back" or "stop correcting" -- would need userspace to say
+ * which.
  */
 struct exynos_ispfe_params_white_balance {
 	struct v4l2_isp_params_block_header header;
 	__u32 gains[EXYNOS_ISPFE_WB_GAINS];
+} __attribute__((aligned(8)));
+
+/*
+ * Thresholds are compared against the sample as **signed** sixteen-bit, which
+ * the counts say rather than any document: the exposure grid ships with its
+ * dark threshold at 0x8000 and reports nothing dark, where an unsigned reading
+ * of 32768 would put every sample in the frame below it. The white balance
+ * grid ships with zero and reports four fifths of a dim room dark, which is
+ * the floor of the same domain.
+ *
+ * So %EXYNOS_ISPFE_METERING_EXCLUDE_NONE is the dark threshold that excludes
+ * nothing and %EXYNOS_ISPFE_METERING_SAMPLE_MAX the saturation threshold that
+ * does, and they are the two ends of one signed range.
+ */
+#define EXYNOS_ISPFE_METERING_SAMPLE_MAX	32767
+#define EXYNOS_ISPFE_METERING_EXCLUDE_NONE	(-32768)
+
+/*
+ * The luma weights are unsigned Q8 in a nine-bit field, so a weight of two is
+ * the most that can be described. The window they gate is a full unsigned
+ * sixteen bits, because it compares a weighted sum of four samples rather than
+ * one -- the two are different widths and the vendor's own accessors read them
+ * that way.
+ */
+#define EXYNOS_ISPFE_METERING_LUMA_ONE		256
+#define EXYNOS_ISPFE_METERING_LUMA_COEFF_MAX	511
+#define EXYNOS_ISPFE_METERING_LUMA_MAX		65535
+
+/**
+ * struct exynos_ispfe_params_metering - What the two statistics grids count
+ *
+ * @header: The parameters block header
+ * @awb_saturation_threshold: A white balance sample above this is counted
+ *	saturated instead of summed
+ * @awb_dark_threshold: A white balance sample below this -- or at it; the
+ *	measurement does not separate the two -- is counted dark instead of
+ *	summed. The vendor sets zero here and four fifths of a dim room's
+ *	samples still come back dark, which says the floor of the domain is at
+ *	or just above zero either way
+ * @awb_luma_coeff: Unsigned Q8 weights on R, Gr, Gb and B -- indexed by
+ *	%EXYNOS_ISPFE_WB_RED and its siblings -- forming the luma that
+ *	@awb_luma_threshold_low and @awb_luma_threshold_high gate on. Each is at
+ *	most %EXYNOS_ISPFE_METERING_LUMA_COEFF_MAX, which is the field's own
+ *	width; a set that describes an ordinary luma sums to
+ *	%EXYNOS_ISPFE_METERING_LUMA_ONE, and the driver does not require that,
+ *	because a deliberately weighted metering is a use rather than a mistake
+ * @awb_luma_threshold_low: The low end of the luma window
+ * @awb_luma_threshold_high: The high end of it
+ * @awb_diff_coring_threshold: A coring threshold on neighbour differences
+ * @ae_saturation_threshold: The exposure grid's own saturation threshold
+ * @ae_dark_threshold: The exposure grid's own dark threshold
+ * @reserved: Must be zero
+ *
+ * The two grids exclude samples rather than clamping them -- which is what
+ * makes a grey-world estimate over the white balance grid ignore both ends --
+ * so the four sample thresholds decide what the numbers in
+ * :c:type:`exynos_ispfe_stats_buffer` are a mean *of*. An algorithm that
+ * cannot set them is metering through someone else's choice.
+ *
+ * **Only the four sample thresholds are known to reach that buffer.** Moving
+ * either grid's saturation or dark threshold moves its counts and sums exactly
+ * as the names say, measured. Moving @awb_luma_coeff, the window it feeds, or
+ * @awb_diff_coring_threshold changes nothing this interface exposes -- with the
+ * window placed over the scene's luma, far below it, and with coring at its
+ * maximum, the white balance grid's counts and means do not move. They are real
+ * fields at read offsets and the driver programs them, so they most likely gate
+ * the per-colour quantities :c:type:`exynos_ispfe_stats_awb_region` still
+ * carries as reserved; until something decodes those, a consumer has no way to
+ * observe what they did, and this interface does not pretend otherwise.
+ *
+ * A dark threshold above its own saturation threshold would exclude every
+ * sample in the frame, and is refused rather than metered.
+ *
+ * The two grids take their own thresholds and are not two views of one
+ * setting: the exposure grid is metered after lens shading -- the hardware's
+ * own name for its tap says so -- so the two see the same scene at different
+ * levels.
+ *
+ * The vendor's own values are 32256 and 0 for the white balance grid and
+ * %EXYNOS_ISPFE_METERING_SAMPLE_MAX and %EXYNOS_ISPFE_METERING_EXCLUDE_NONE
+ * for the exposure grid, so as shipped the exposure grid counts every sample
+ * and the white balance grid excludes what sits at either end of its range.
+ * They are what a block sent with ``V4L2_ISP_PARAMS_FL_BLOCK_DISABLE`` returns
+ * to.
+ *
+ * What is **not** here is the region geometry. The grids' 64 x 48 regions and
+ * the cell size that tiles them over the sensor are derived from the format,
+ * not chosen: they are the hardware's description of itself, and a buffer that
+ * could disagree with the driver about them would give the two of them two
+ * sources for one fact.
+ */
+struct exynos_ispfe_params_metering {
+	struct v4l2_isp_params_block_header header;
+	__s16 awb_saturation_threshold;
+	__s16 awb_dark_threshold;
+	__u16 awb_luma_coeff[EXYNOS_ISPFE_WB_GAINS];
+	__u16 awb_luma_threshold_low;
+	__u16 awb_luma_threshold_high;
+	__u16 awb_diff_coring_threshold;
+	__s16 ae_saturation_threshold;
+	__s16 ae_dark_threshold;
+	__u16 reserved;
+} __attribute__((aligned(8)));
+
+/*
+ * The shading grid: 33 columns by 25 rows of four gains, one per Bayer colour
+ * in the same R, Gr, Gb, B order everything else here uses, covering the whole
+ * picture with the outermost samples on its edges.
+ *
+ * The hardware reads them in a tiled layout, four rows of gains to a record,
+ * with the twenty-fifth row alone in a record whose other three rows are
+ * padding. That layout is the driver's business: what a block carries is the
+ * grid.
+ */
+#define EXYNOS_ISPFE_LSC_COLUMNS		33
+#define EXYNOS_ISPFE_LSC_ROWS			25
+
+/* Unsigned Q12, the same scale as the white balance gains: 4096 is 1.0. */
+#define EXYNOS_ISPFE_LSC_GAIN_ONE		4096
+
+/*
+ * The field is sixteen bits, so this is what can be described rather than a
+ * policy: a gain of 15.999756. The vendor's own tables run from exactly
+ * %EXYNOS_ISPFE_LSC_GAIN_ONE at their lowest point, near the centre, to about
+ * 5.2 at a corner, and none of the 54 captured ones has a single sample below
+ * unity.
+ */
+#define EXYNOS_ISPFE_LSC_GAIN_MAX		65535
+
+/**
+ * struct exynos_ispfe_params_lens_shading - The lens shading gain grid
+ *
+ * @header: The parameters block header
+ * @gains: %EXYNOS_ISPFE_LSC_ROWS rows of %EXYNOS_ISPFE_LSC_COLUMNS columns of
+ *	four unsigned Q12 gains, indexed by %EXYNOS_ISPFE_WB_RED and its
+ *	siblings
+ *
+ * The gain applied to a pixel is this grid interpolated at its position, so
+ * the grid describes the whole picture rather than a corner of it and its
+ * outermost samples sit on the edges. Each gain is at least one -- zero is a
+ * channel switched off rather than corrected -- and at most
+ * %EXYNOS_ISPFE_LSC_GAIN_MAX.
+ *
+ * This is the only place in the graph where shading can be corrected: the back
+ * end has no such stage. What it corrects is everything downstream of it,
+ * which is the processed image **and the exposure statistics** -- those are
+ * metered after this stage, and moving the grid moves them. What it does not
+ * reach is the raw output, which leaves the receiver before this stage runs:
+ * a grid sent while the raw path is streaming still changes
+ * :c:type:`exynos_ispfe_stats_ae` and still changes nothing in the raw
+ * buffers.
+ *
+ * A grid is per unit and per readout rather than per scene. Measured over 54
+ * captured vendor programs, a table is the same table across the frames of one
+ * capture to within 1.12% at its worst grid point, and differs by up to 30%
+ * between two sensor readouts of one camera and 42% between two cameras. So a
+ * consumer that has one calibration for this unit and this mode has what this
+ * block wants, and does not need to recompute it per frame.
+ *
+ * Disabling this block (%V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) returns the grid to
+ * the driver's default -- the calibration the running program was captured
+ * with -- rather than switching correction off. Unity everywhere is how to ask
+ * for no correction, and it is a grid like any other.
+ */
+struct exynos_ispfe_params_lens_shading {
+	struct v4l2_isp_params_block_header header;
+	__u16 gains[EXYNOS_ISPFE_LSC_ROWS][EXYNOS_ISPFE_LSC_COLUMNS]
+		   [EXYNOS_ISPFE_WB_GAINS];
 } __attribute__((aligned(8)));
 
 /**
@@ -105,7 +297,9 @@ struct exynos_ispfe_params_white_balance {
  * The largest a buffer's block list can be, which is every block type once.
  */
 #define EXYNOS_ISPFE_PARAMS_MAX_SIZE \
-	sizeof(struct exynos_ispfe_params_white_balance)
+	(sizeof(struct exynos_ispfe_params_white_balance) + \
+	 sizeof(struct exynos_ispfe_params_metering) + \
+	 sizeof(struct exynos_ispfe_params_lens_shading))
 
 /*
  * Both grids are the same shape: LMP meters 64 x 48 rectangular regions over
