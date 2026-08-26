@@ -18,10 +18,48 @@ algorithms:
   # linear until it starts compressing and puts full scale somewhere above
   # 8509.  Fourteen bits fits, and it makes a correctly exposed scene land at
   # 0.34, which is where an AGC target belongs.
+  #
+  # `AeExposureMode` is the split: given a total exposure, how much of it is
+  # time and how much is gain.  **One number decides a mode** -- the exposure
+  # time it will not exceed while it still has gain in hand -- and the three
+  # are the conventional shutter speeds either side of this readout's ceiling:
+  # 1/125 s, 1/60 s and 1/30 s.  The sensor's own maximum is 3,198 lines of
+  # 10.39 us, which is 33.2 ms, so the longest cap is the frame itself.
+  #
+  # The gain column is that stage's *ceiling*, and it is the sensor's maximum
+  # at every stage on purpose: it makes a mode a cap on time rather than a
+  # blend, so within a mode gain is spent before time is lengthened again, and
+  # the caps after the first are only reached once 16x has run out.  That is
+  # what makes the modes strictly ordered -- on any scene the loop is not
+  # pinned on, Short exposes for less time than Normal and Normal less than
+  # Long -- which a ladder that interleaved the two axes would not be.
+  #
+  # `ExposureLong` is what the empty-stage default was doing, written down:
+  # time to the sensor's maximum before gain is touched at all.  It costs a
+  # whole 34 ms frame of motion blur in any light dim enough to need it, and
+  # nobody chose it -- it is what libipa does when a tuning file says nothing.
+  #
+  # `ExposureNormal` is the default.  Handed the total the *old* loop settled
+  # at on its scene -- 15.1 ms at 4.15x, so 62.5 ms-x -- this ladder splits it
+  # 16.7 ms at 3.75x, a fifth of a stop from the point that was judged
+  # acceptable before the framework landed.  That the old point looked
+  # deliberate is an accident worth naming: 4.15x is exactly the *sensor
+  # driver's* default gain code, 777 of 960, and the old loop moved exposure
+  # first and gain only against a limit, so it never had cause to move it.
   - Agc:
       relativeLuminanceTarget: 0.34
       damping: 0.35
       gridFullScale: 16383
+      AeExposureMode:
+        ExposureNormal:
+          exposureTime: [ 16667, 33333 ]
+          gain: [ 16.0, 16.0 ]
+        ExposureShort:
+          exposureTime: [ 8000, 16667, 33333 ]
+          gain: [ 16.0, 16.0, 16.0 ]
+        ExposureLong:
+          exposureTime: [ 33333 ]
+          gain: [ 16.0 ]
 
   # What the two statistics grids count.  Both **exclude** samples rather than
   # clamping them, so these four thresholds decide what every number in the
