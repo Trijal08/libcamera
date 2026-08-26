@@ -448,8 +448,10 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		context.configuration.sensor.maxGainCode);
 
 	LOG(ExynosBECoreAgc, Debug)
-		<< "Luma " << luma << " over " << hist.bins() << " bins, mode "
-		<< frameContext.agc.meteringMode << " -> exposure "
+		<< "Luma " << luma << " over " << hist.bins() << " bins, metering "
+		<< frameContext.agc.meteringMode << " constraint "
+		<< frameContext.agc.constraintMode << " exposure mode "
+		<< frameContext.agc.exposureMode << " -> exposure "
 		<< context.activeState.agc.exposure << " gain " << aGain
 		<< "x (code " << context.activeState.agc.gainCode
 		<< "), quantization " << qGain << " digital " << dGain;
