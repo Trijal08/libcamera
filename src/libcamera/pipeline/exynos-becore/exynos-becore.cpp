@@ -69,6 +69,9 @@ LOG_DEFINE_CATEGORY(ExynosBECore)
 
 namespace {
 
+/* The processed path's default raster; see generateConfiguration(). */
+constexpr Size kDefaultOutputSize{ 4000, 3000 };
+
 /* The entity names the driver registers, which are the handler's contract. */
 constexpr const char *kReceiverName = "exynos-ispfe csis1";
 constexpr const char *kRawName = "exynos-ispfe capture";
@@ -576,7 +579,16 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
 
 	const bool raw = roles[0] == StreamRole::Raw;
 	const PixelFormat pixelFormat = raw ? formats::SRGGB10 : formats::NV21;
-	const Size size = raw ? data->rawSize() : data->outputSize();
+	/*
+	 * The processed default is stated rather than read back from the node.
+	 * The node holds whatever it was last set to, so reading it would make
+	 * the default depend on what some earlier process happened to ask for --
+	 * a capture at 640x480 would leave the next one defaulting to 640x480.
+	 *
+	 * 4000x3000 is the driver's own power-on raster and the size every
+	 * captured vendor program and every comparison in this project uses.
+	 */
+	const Size size = raw ? data->rawSize() : kDefaultOutputSize;
 
 	/*
 	 * What the node says it takes, rather than the one size it happens to
