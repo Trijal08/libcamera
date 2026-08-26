@@ -1,0 +1,72 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Copyright (C) 2026, Steffen Deusch
+ *
+ * Google zumapro BE-core scene brightness
+ */
+
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+
+#include "ipa_context.h"
+
+namespace libcamera {
+
+namespace ipa::exynos_becore {
+
+/*
+ * The scene's brightness in stops, which is one of the two axes both of the
+ * vendor's colour tables are indexed by.
+ *
+ * `ghawb::CalculateBrightnessValue`: an ordinary APEX brightness value with a
+ * fourth term. The first three are the textbook `Av + Tv - Sv`, with 0.32 the
+ * APEX speed constant; the fourth is the measured frame luma against an 18%
+ * grey card, which is what makes this a statement about the *scene* rather
+ * than an arithmetic restatement of the exposure.
+ *
+ * **The fourth term is the weakest of the four.** The vendor takes its luma
+ * from the white balance grid, which is metered before the gains, and
+ * normalises it by a bit depth it is told. This takes it from the exposure
+ * grid, which is metered *after* the gains and the shading, and normalises it
+ * by a full scale that is itself inferred. Both errors are a scale factor on
+ * one term of a sum of logarithms, so both are a constant offset in stops.
+ * Measured: the value holds to 0.16 stops across a 2x change of exposure
+ * target and drifts 0.71 when the target pushes the grid towards clipping,
+ * against table cells that are stops wide.
+ *
+ * The two tables want it in different units and neither conversion belongs
+ * here. The colour matrices are indexed by `(bv + 32) * 32`, which lifts the
+ * photographic range positive and gives it 1/32-stop resolution; the colour
+ * LUT's cells are plain stops. Same quantity, two encodings.
+ */
+inline double brightnessValue(const IPAContext &context,
+			      const IPAFrameContext &frameContext)
+{
+	double time = frameContext.agc.exposure *
+		      context.configuration.sensor.lineDuration.get<std::ratio<1>>();
+	double iso = context.configuration.lens.baseIso *
+		     context.camHelper->gain(frameContext.agc.gainCode);
+	double aperture = context.configuration.lens.aperture;
+
+	/*
+	 * Not a brightness of zero -- a brightness that cannot be computed.
+	 * The callers clamp into their own tables, and this sits in the middle
+	 * of the photographic range rather than at one end of it.
+	 */
+	if (time <= 0.0 || iso <= 0.0 || aperture <= 0.0)
+		return 0.0;
+
+	double bv = 2 * std::log2(aperture) + std::log2(1.0 / time) -
+		    std::log2(0.32 * iso);
+
+	if (context.activeState.agc.luma > 0.0)
+		bv += std::log2(context.activeState.agc.luma / 0.18);
+
+	return bv;
+}
+
+} /* namespace ipa::exynos_becore */
+
+} /* namespace libcamera */

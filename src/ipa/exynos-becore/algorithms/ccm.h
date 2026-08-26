@@ -54,8 +54,8 @@ public:
 			     ControlList &metadata) override;
 
 private:
-	double brightnessValue(const IPAContext &context,
-			       const IPAFrameContext &frameContext) const;
+	double encodedBrightness(const IPAContext &context,
+				 const IPAFrameContext &frameContext) const;
 	Matrix select(double bv, double cct) const;
 
 	std::vector<Band> bands_;
