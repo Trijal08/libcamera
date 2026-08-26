@@ -17,6 +17,8 @@
 
 #include "ccm.h"
 
+#include "brightness.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -378,44 +380,16 @@ int Ccm::configure(IPAContext &context,
 }
 
 /*
- * The scene's brightness, on the scale the vendor's colour table is indexed by.
- *
- * `ghawb::CalculateBrightnessValue`: an ordinary APEX brightness value with a
- * fourth term. The first three are the textbook `Av + Tv - Sv`, with 0.32 the
- * APEX speed constant; the fourth is the measured frame luma against an 18%
- * grey card, which is what makes this a statement about the *scene* rather
- * than an arithmetic restatement of the exposure. Then `(bv + 32) * 32`, which
- * lifts the photographic range positive and gives it 1/32-stop resolution.
- *
- * **The fourth term is the weakest of the four.** The vendor takes its luma
- * from the white balance grid, which is metered before the gains, and
- * normalises it by a bit depth it is told. This takes it from the exposure
- * grid, which is metered *after* the gains and the shading, and normalises it
- * by a full scale that is itself inferred. Both errors are a scale factor on
- * one term of a sum of logarithms, so both are a constant offset in stops, and
- * the bands are 4 to 6 stops wide with 1.5-stop overlaps. Measured: the value
- * holds to 0.16 stops across a 2x change of exposure target and drifts 0.71
- * when the target pushes the grid towards clipping.
+ * This table's own encoding of the scene brightness, which `brightness.h`
+ * computes in stops: `(bv + 32) * 32` lifts the photographic range positive
+ * and gives it 1/32-stop resolution. Its bands are 4 to 6 stops wide with
+ * 1.5-stop overlaps, which is what makes the fourth term's known error
+ * tolerable.
  */
-double Ccm::brightnessValue(const IPAContext &context,
-			    const IPAFrameContext &frameContext) const
+double Ccm::encodedBrightness(const IPAContext &context,
+			      const IPAFrameContext &frameContext) const
 {
-	double time = frameContext.agc.exposure *
-		      context.configuration.sensor.lineDuration.get<std::ratio<1>>();
-	double iso = context.configuration.lens.baseIso *
-		     context.camHelper->gain(frameContext.agc.gainCode);
-	double aperture = context.configuration.lens.aperture;
-
-	if (time <= 0.0 || iso <= 0.0 || aperture <= 0.0)
-		return 0.0;
-
-	double bv = 2 * std::log2(aperture) + std::log2(1.0 / time) -
-		    std::log2(0.32 * iso);
-
-	if (context.activeState.agc.luma > 0.0)
-		bv += std::log2(context.activeState.agc.luma / 0.18);
-
-	return std::max(0.0, (bv + 32.0) * 32.0);
+	return std::max(0.0, (brightnessValue(context, frameContext) + 32.0) * 32.0);
 }
 
 Matrix Ccm::select(double bv, double cct) const
@@ -453,7 +427,7 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		context.activeState.ccm.matrix = *override_;
 	else
 		context.activeState.ccm.matrix =
-			select(brightnessValue(context, frameContext),
+			select(encodedBrightness(context, frameContext),
 			       frameContext.awb.colourTemperature);
 
 	frameContext.ccm.matrix = context.activeState.ccm.matrix;
