@@ -4,23 +4,29 @@
  *
  * Google zumapro BE-core IPA
  *
- * The first thing that computes anything for this hardware. Until now every
- * value the back end programmed came from the kernel: six of its eight block
- * types replay the vendor's own captured tuning as a driver default, and the
- * other two are an identity. So the picture has been the vendor's, fixed, and
- * nothing has responded to a scene.
+ * The first thing that computes anything for this hardware, and now also the
+ * only thing that carries a value for it. The driver defaults every one of
+ * BE-core's eight block types to an identity, a bypass or the block's own
+ * nothing -- ADR 0009's rule that no captured tuning ships in the kernel -- so
+ * a frame nobody sends parameters for is correct and flat: linear light, no
+ * chroma lattice, no sharpening, no noise reduction.
  *
- * This sends **one** block per frame -- the colour-correction matrix -- and
- * that is deliberate. Every block type is validated by exactly one static
- * check in this project (send the vendor's captured values, get the vendor's
- * program back), so the first buffer userspace composes exercises the whole
- * path for the first time: the block header, the driver's exact-size check,
- * its encoder, and the per-frame update under load. One value to get wrong is
- * a better place to find that out than two hundred.
+ * Two blocks are sent per frame, and they are two different kinds of thing:
  *
- * There is no statistics feedback yet, so the matrix is stated rather than
- * estimated. `EXYNOS_BECORE_CCM` selects which one, and that is a bring-up
- * knob rather than an interface:
+ * The **colour-correction matrix** is policy. It should be white balance's own
+ * output; nothing measures an illuminant well enough for that yet, so it is
+ * stated.
+ *
+ * The **output tone curve** is a calibration -- the same 65 knots on all three
+ * of the phone's cameras and in all eighteen captured programs -- and it comes
+ * from a libcamera tuning file. The phone's own values are exactly gamma 2.2,
+ * so this is the pipeline's output transfer function rather than a grade, and
+ * the driver's identity default means linear light leaves the pipeline. Which
+ * transfer function to encode with is still the consumer's choice, which is
+ * what puts it on this side of the boundary.
+ *
+ * `EXYNOS_BECORE_CCM` selects the matrix, and that is a bring-up knob rather
+ * than an interface:
  *
  *   unset / "identity"  the neutral matrix
  *   "swap"              red and blue exchanged, which is the visible proof
@@ -38,6 +44,7 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <optional>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
@@ -59,6 +66,7 @@
 #include <libcamera/ipa/ipa_module_info.h>
 
 #include "libcamera/internal/mapped_framebuffer.h"
+#include "libcamera/internal/yaml_parser.h"
 
 #include <libipa/camera_sensor_helper.h>
 
@@ -165,6 +173,66 @@ Matrix selectMatrix()
 	return matrix;
 }
 
+using ToneCurve = std::array<std::array<uint16_t, EXYNOS_BECORE_GAMMA_POINTS>,
+			     EXYNOS_BECORE_GAMMA_CHANNELS>;
+
+constexpr const char *kChannelNames[EXYNOS_BECORE_GAMMA_CHANNELS] = {
+	"red", "green", "blue",
+};
+
+/*
+ * The output tone curve, out of the tuning file's `tone_curve` node: three
+ * lists of 65 Q14 samples on the block's own non-uniform input grid.
+ *
+ * The checks here are the driver's, repeated. They have to be, because the
+ * kernel enforces them at QBUF and a buffer it refuses is a frame that does
+ * not run -- so a mistyped tuning file would show up as a dead camera three
+ * layers from the digit that caused it, where this makes it one line in the
+ * log and a picture that renders linear.
+ */
+std::optional<ToneCurve> parseToneCurve(const ValueNode &node)
+{
+	ToneCurve curve;
+
+	for (unsigned int c = 0; c < EXYNOS_BECORE_GAMMA_CHANNELS; c++) {
+		const ValueNode &channel = node[kChannelNames[c]];
+		unsigned int i = 0;
+
+		if (channel.size() != EXYNOS_BECORE_GAMMA_POINTS) {
+			LOG(IPAExynosBECore, Error)
+				<< "tone_curve." << kChannelNames[c] << " has "
+				<< channel.size() << " points, not "
+				<< EXYNOS_BECORE_GAMMA_POINTS;
+			return {};
+		}
+
+		for (const auto &point : channel.asList()) {
+			auto value = point.get<uint16_t>();
+			unsigned int limit = i == EXYNOS_BECORE_GAMMA_POINTS - 1
+					   ? EXYNOS_BECORE_GAMMA_ONE
+					   : EXYNOS_BECORE_GAMMA_MAX;
+
+			if (!value || *value > limit) {
+				LOG(IPAExynosBECore, Error)
+					<< "tone_curve." << kChannelNames[c]
+					<< "[" << i << "] is not a number at"
+					   " most " << limit;
+				return {};
+			}
+			if (i && *value < curve[c][i - 1]) {
+				LOG(IPAExynosBECore, Error)
+					<< "tone_curve." << kChannelNames[c]
+					<< " decreases at point " << i;
+				return {};
+			}
+
+			curve[c][i++] = *value;
+		}
+	}
+
+	return curve;
+}
+
 } /* namespace */
 
 class IPAExynosBECore : public IPAExynosBECoreInterface
@@ -189,8 +257,17 @@ private:
 			    const ControlList &sensorControls);
 	void updateWhiteBalance(const exynos_ispfe_stats_awb &awb);
 
+	int loadTuning(const std::string &path);
+
 	std::map<unsigned int, MappedFrameBuffer> buffers_;
 	Matrix matrix_ = kIdentity;
+
+	/*
+	 * The grade, when a tuning file carried one. Empty is not a failure and
+	 * not a neutral curve either: it means this IPA sends no gamma block at
+	 * all, and the driver's own identity default stands.
+	 */
+	std::optional<ToneCurve> toneCurve_;
 
 	/*
 	 * The sensor's own control map, kept because a ControlList sent back to
@@ -240,6 +317,10 @@ int IPAExynosBECore::init(const IPASettings &settings)
 		return -ENODEV;
 	}
 
+	int ret = loadTuning(settings.configurationFile);
+	if (ret)
+		return ret;
+
 	matrix_ = selectMatrix();
 
 	LOG(IPAExynosBECore, Info)
@@ -247,6 +328,73 @@ int IPAExynosBECore::init(const IPASettings &settings)
 		<< " " << matrix_[2] << "; " << matrix_[3] << " " << matrix_[4]
 		<< " " << matrix_[5] << "; " << matrix_[6] << " " << matrix_[7]
 		<< " " << matrix_[8] << "]";
+
+	return 0;
+}
+
+/*
+ * The tuning file, which is where the values the kernel no longer carries live.
+ *
+ * Every block BE-core takes defaults to an identity, a bypass or the block's
+ * own nothing in the driver -- ADR 0009's rule that no captured tuning ships --
+ * so what this file holds is the whole difference between a frame that is
+ * merely correct and one that looks like a photograph. There is exactly one
+ * such value today, the output tone curve, and the file's schema is flat for
+ * that reason: when this IPA moves onto libipa's algorithm framework the node
+ * becomes an entry under `algorithms`, and pretending it already is one would
+ * be a shape with nothing behind it.
+ *
+ * A missing file is not fatal. `configurationFile()` falls back to
+ * `uncalibrated.yaml`, which deliberately carries nothing, and a camera that
+ * reaches it develops through the driver's identity: linear light, which looks
+ * wrong in a way that says "this camera has no calibration" rather than
+ * quietly borrowing another one's.
+ */
+int IPAExynosBECore::loadTuning(const std::string &path)
+{
+	if (path.empty()) {
+		LOG(IPAExynosBECore, Warning)
+			<< "No tuning file; the picture will render linear";
+		return 0;
+	}
+
+	File file(path);
+	if (!file.open(File::OpenModeFlag::ReadOnly)) {
+		int ret = file.error();
+		LOG(IPAExynosBECore, Error)
+			<< "Failed to open tuning file " << path << ": "
+			<< strerror(-ret);
+		return ret;
+	}
+
+	std::unique_ptr<ValueNode> data = YamlParser::parse(file);
+	if (!data)
+		return -EINVAL;
+
+	unsigned int version = (*data)["version"].get<uint32_t>(0);
+	if (version != 1) {
+		LOG(IPAExynosBECore, Error)
+			<< "Tuning file " << path << " is version " << version
+			<< ", not 1";
+		return -EINVAL;
+	}
+
+	if (!data->contains("tone_curve")) {
+		LOG(IPAExynosBECore, Warning)
+			<< "Tuning file " << path << " carries no tone curve;"
+			   " the picture will render linear";
+		return 0;
+	}
+
+	toneCurve_ = parseToneCurve((*data)["tone_curve"]);
+	if (!toneCurve_)
+		return -EINVAL;
+
+	const auto &red = (*toneCurve_)[0];
+	LOG(IPAExynosBECore, Info)
+		<< "Tone curve Q14 from " << path << ": " << red[0] << " "
+		<< red[1] << " " << red[2] << " .. " << red[red.size() - 3]
+		<< " " << red[red.size() - 2] << " " << red[red.size() - 1];
 
 	return 0;
 }
@@ -565,6 +713,23 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 		ccm->matrix[i] = matrix_[i];
 	for (unsigned int i = 0; i < EXYNOS_BECORE_CCM_OFFSETS; i++)
 		ccm->offsets[i] = 0;
+
+	/*
+	 * The tone curve. It does not move frame to frame -- it is a
+	 * calibration, not a policy -- but it is sent with every buffer because a
+	 * parameters buffer describes the frame it belongs to, and the driver
+	 * keeps whatever it was last given only until something else disables
+	 * the block. Sending 99 words a frame costs nothing measurable against
+	 * a 4000x3000 capture.
+	 */
+	if (toneCurve_) {
+		auto gamma = params.block<BECoreBlocks::Gamma>();
+		gamma.setEnabled(true);
+
+		for (unsigned int c = 0; c < EXYNOS_BECORE_GAMMA_CHANNELS; c++)
+			for (unsigned int i = 0; i < EXYNOS_BECORE_GAMMA_POINTS; i++)
+				gamma->curve[c][i] = (*toneCurve_)[c][i];
+	}
 
 	ISPFEParams frontParams(front->second.planes()[0]);
 
