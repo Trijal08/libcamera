@@ -11,6 +11,8 @@
 
 #include <libcamera/control_ids.h>
 
+#include <libcamera/base/utils.h>
+
 #include <libipa/agc_mean_luminance.h>
 #include <libipa/histogram.h>
 
@@ -60,9 +62,23 @@ private:
 	mutable unsigned int weightColumns_ = 0;
 	mutable int32_t weightMode_ = -1;
 
+	utils::Duration flickerFloor(IPAContext &context,
+				     const IPAFrameContext &frameContext,
+				     utils::Duration exposureTime,
+				     double &analogueGain) const;
+
 	int32_t mode_ = controls::MeteringMatrix;
 	double fullScale_ = 16383.0;
 	bool enabled_ = true;
+
+	/*
+	 * The flicker period this camera starts with, and whether it starts
+	 * avoiding it. Both are the tuning file's, because the mains frequency
+	 * is a property of where the phone is rather than of the sensor -- so
+	 * the default is FlickerOff and an application that knows says so.
+	 */
+	int32_t flickerMode_ = controls::FlickerOff;
+	utils::Duration flickerPeriod_;
 };
 
 } /* namespace algorithms */

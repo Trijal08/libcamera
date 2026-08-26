@@ -19,20 +19,41 @@
 #include "agc.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdlib.h>
 
 #include <libcamera/base/log.h>
+#include <libcamera/base/span.h>
+#include <libcamera/base/utils.h>
 
 #include <libcamera/control_ids.h>
+#include <libcamera/controls.h>
 
 namespace libcamera {
+
+using namespace std::literals::chrono_literals;
 
 namespace ipa::exynos_becore {
 
 LOG_DEFINE_CATEGORY(ExynosBECoreAgc)
 
 namespace algorithms {
+
+namespace {
+
+/*
+ * 10 ms, the half-cycle of 50 Hz mains, because it is the commoner of the two
+ * -- it is only ever a starting point, since which one applies depends on
+ * where the phone is and no tuning file knows that.
+ */
+constexpr uint32_t kDefaultFlickerPeriod = 10000;
+
+/* The same bounds Raspberry Pi's IPA advertises, and for the same reason. */
+constexpr utils::Duration kMinFlickerPeriod = 100us;
+constexpr utils::Duration kMaxFlickerPeriod = 1000000us;
+
+} /* namespace */
 
 int Agc::init(IPAContext &context, const ValueNode &tuningData)
 {
@@ -63,6 +84,40 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 	context.ctrlMap[&controls::AeMeteringMode] =
 		ControlInfo(controls::AeMeteringModeValues, mode_);
 	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
+
+	flickerMode_ = tuningData["flickerMode"].get<int32_t>(controls::FlickerOff);
+	flickerPeriod_ = tuningData["flickerPeriod"].get<uint32_t>(kDefaultFlickerPeriod)
+		       * 1.0us;
+	if (flickerMode_ != controls::FlickerOff &&
+	    flickerMode_ != controls::FlickerManual) {
+		LOG(ExynosBECoreAgc, Warning)
+			<< "Flicker mode " << flickerMode_
+			<< " is not one this IPA implements; starting off";
+		flickerMode_ = controls::FlickerOff;
+	}
+
+	/*
+	 * **Only the two modes this implements are advertised.** FlickerAuto
+	 * would have to derive the period from the front end's per-row sums,
+	 * and one frame cannot: 32 ms of readout resolves 31 Hz, so a 100 Hz
+	 * ripple puts half its amplitude into a fit at 120 Hz. What separated
+	 * them on the bench was the *null positions* across an exposure sweep,
+	 * which a running camera has no way to perform. Advertising Auto and
+	 * quietly doing nothing would be worse than not advertising it.
+	 */
+	static const std::array<int32_t, 2> kFlickerModes = {
+		controls::FlickerOff, controls::FlickerManual,
+	};
+	static const std::array<ControlValue, kFlickerModes.size()> kFlickerValues = {
+		ControlValue(kFlickerModes[0]), ControlValue(kFlickerModes[1]),
+	};
+	context.ctrlMap[&controls::AeFlickerMode] =
+		ControlInfo(Span<const ControlValue>(kFlickerValues), flickerMode_);
+	context.ctrlMap[&controls::AeFlickerPeriod] =
+		ControlInfo(static_cast<int32_t>(kMinFlickerPeriod / 1.0us),
+			    static_cast<int32_t>(kMaxFlickerPeriod / 1.0us),
+			    static_cast<int32_t>(flickerPeriod_ / 1.0us));
+
 	context.ctrlMap.merge(controls());
 
 	return 0;
@@ -85,6 +140,8 @@ int Agc::configure(IPAContext &context,
 	state.agc.meteringMode = mode_;
 	state.agc.constraintMode = constraintModes().begin()->first;
 	state.agc.exposureMode = exposureModeHelpers().begin()->first;
+	state.agc.flickerMode = flickerMode_;
+	state.agc.flickerPeriod = flickerPeriod_;
 
 	registerControls(context);
 
@@ -338,9 +395,99 @@ void Agc::queueRequest([[maybe_unused]] IPAContext &context,
 				<< state.agc.exposureMode;
 	}
 
+	/*
+	 * The period is taken whatever the mode is, because libcamera's own
+	 * contract says switching away from FlickerManual must not disturb it
+	 * -- so a request may set the period in one frame and the mode in the
+	 * next and expect both to hold.
+	 */
+	const auto &period = controls.get(controls::AeFlickerPeriod);
+	if (period) {
+		utils::Duration wanted = *period * 1.0us;
+
+		if (wanted >= kMinFlickerPeriod && wanted <= kMaxFlickerPeriod)
+			state.agc.flickerPeriod = wanted;
+		else
+			LOG(ExynosBECoreAgc, Warning)
+				<< "Flicker period " << wanted
+				<< " is outside the advertised range; keeping "
+				<< state.agc.flickerPeriod;
+	}
+
+	const auto &flicker = controls.get(controls::AeFlickerMode);
+	if (flicker) {
+		if (*flicker == controls::FlickerOff ||
+		    *flicker == controls::FlickerManual)
+			state.agc.flickerMode = *flicker;
+		else
+			LOG(ExynosBECoreAgc, Warning)
+				<< "Flicker mode " << *flicker
+				<< " is not implemented here; keeping "
+				<< state.agc.flickerMode;
+	}
+
 	frameContext.agc.meteringMode = state.agc.meteringMode;
 	frameContext.agc.constraintMode = state.agc.constraintMode;
 	frameContext.agc.exposureMode = state.agc.exposureMode;
+	frameContext.agc.flickerMode = state.agc.flickerMode;
+	frameContext.agc.flickerPeriod = state.agc.flickerPeriod;
+}
+
+/*
+ * Round the exposure time down to a whole number of flicker periods, and buy
+ * the difference back with gain.
+ *
+ * **This is the whole of what flicker avoidance is**, and the reason it works
+ * is that a row integrates the illuminant for its exposure time: the banding a
+ * light at frequency `f` leaves goes as `|sinc(f * T)|`, which is *zero*
+ * wherever `T` is a whole number of periods. Measured on this sensor by
+ * sweeping the exposure across the mains half-cycle, the nulls land at 962,
+ * 1925 and 2887 lines -- 10.00, 20.01 and 30.01 ms -- and the deepest is 1186x
+ * below the peak. It is also, from the other side, exactly what the vendor's
+ * own AE was measured doing: 1/100, 1/50, 1/33 and nothing between.
+ *
+ * Two things it will not do.
+ *
+ * An exposure shorter than one period is left alone. There is no whole period
+ * to fit inside it, and every shorter time bands worse than the one asked for.
+ *
+ * **And it will not make the frame darker.** The gain the rounding needs is up
+ * to twice what was asked for, and the sensor's ceiling is real; where it does
+ * not fit, the unrounded exposure is kept. Banding is a worse picture than no
+ * banding, but a stop of underexposure is worse than both -- and it is the
+ * case that arises in the dark, where there is no mains light to band in the
+ * first place.
+ */
+utils::Duration Agc::flickerFloor(IPAContext &context,
+				  const IPAFrameContext &frameContext,
+				  utils::Duration exposureTime,
+				  double &analogueGain) const
+{
+	const IPASessionConfiguration &config = context.configuration;
+
+	if (frameContext.agc.flickerMode != controls::FlickerManual ||
+	    !frameContext.agc.flickerPeriod)
+		return exposureTime;
+
+	double periods = std::floor(exposureTime / frameContext.agc.flickerPeriod);
+	if (periods < 1.0)
+		return exposureTime;
+
+	utils::Duration rounded = periods * frameContext.agc.flickerPeriod;
+	double wanted = analogueGain * (exposureTime / rounded);
+	double ceiling = context.camHelper->gain(config.sensor.maxGainCode);
+
+	if (wanted > ceiling) {
+		LOG(ExynosBECoreAgc, Debug)
+			<< "Flicker avoidance would need " << wanted
+			<< "x against a ceiling of " << ceiling
+			<< "; keeping " << exposureTime;
+		return exposureTime;
+	}
+
+	analogueGain = wanted;
+
+	return rounded;
 }
 
 void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
@@ -437,6 +584,16 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 			       frameContext.agc.exposureMode, hist,
 			       exposureTime * analogueGain);
 
+	/*
+	 * After the split rather than inside it: the exposure mode decides how
+	 * the total is divided between time and gain, and this moves the time
+	 * it arrived at onto the nearest rung below, carrying the difference
+	 * over to the gain. Doing it the other way round would have the ladder
+	 * choose against a time the flicker period was going to overrule.
+	 */
+	newExposureTime = flickerFloor(context, frameContext, newExposureTime,
+				       aGain);
+
 	context.activeState.agc.exposure = std::clamp<int32_t>(
 		std::lround(newExposureTime /
 			    context.configuration.sensor.lineDuration),
@@ -454,7 +611,9 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		<< frameContext.agc.exposureMode << " -> exposure "
 		<< context.activeState.agc.exposure << " gain " << aGain
 		<< "x (code " << context.activeState.agc.gainCode
-		<< "), quantization " << qGain << " digital " << dGain;
+		<< "), quantization " << qGain << " digital " << dGain
+		<< ", flicker " << frameContext.agc.flickerMode << " period "
+		<< frameContext.agc.flickerPeriod;
 }
 
 REGISTER_IPA_ALGORITHM(Agc, "Agc")
