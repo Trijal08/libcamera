@@ -176,6 +176,9 @@ public:
 
 	Status validate() override;
 
+	/* What the sensor can actually deliver of a requested orientation. */
+	Transform combinedTransform_ = Transform::Identity;
+
 	/* Which of the two paths validate() settled on. */
 	bool raw() const { return raw_; }
 
@@ -467,10 +470,19 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 	if (config_.empty())
 		return Invalid;
 
-	if (orientation != Orientation::Rotate0) {
-		orientation = Orientation::Rotate0;
+	/*
+	 * The sensor is mounted a quarter turn from upright and nothing here
+	 * can undo it: a quarter turn is a transpose, this sensor exposes no
+	 * flip controls, and neither the front end nor MCSC transposes. So ask
+	 * the sensor what is achievable rather than asserting Rotate0 -- with
+	 * no transform available it reports the mounting orientation back, and
+	 * that is the honest answer. Claiming Rotate0 would tell an application
+	 * the frame is upright when it is 90 degrees off.
+	 */
+	Orientation requested = orientation;
+	combinedTransform_ = data_->sensor_->computeTransform(&orientation);
+	if (orientation != requested)
 		status = Adjusted;
-	}
 
 	if (config_.size() > 1) {
 		config_.resize(1);
