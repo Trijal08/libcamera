@@ -13,9 +13,12 @@
  *
  * Four blocks are sent, and they are not all the same kind of thing:
  *
- * The **colour-correction matrix** is policy. It should be white balance's own
- * output; nothing measures an illuminant well enough for that yet, so it is
- * stated.
+ * The **colour-correction matrix** is a calibration the *scene* indexes. The
+ * vendor tunes it as a two-dimensional table, brightness bands by colour
+ * temperature regions, both axes overlapping so that a scene moving between
+ * cells crosses a blend rather than a step; the tuning file carries the table
+ * and this walks it, from the brightness value the exposure and the metered
+ * luma give and the colour temperature the white balance gains project to.
  *
  * The **lens shading grid** is the other kind of calibration: per unit and per
  * readout, and the only stage in the graph that corrects shading. It is sent
@@ -32,10 +35,11 @@
  * transfer function to encode with is still the consumer's choice, which is
  * what puts it on this side of the boundary.
  *
- * `EXYNOS_BECORE_CCM` selects the matrix, and that is a bring-up knob rather
+ * `EXYNOS_BECORE_CCM` overrides the matrix, and that is a bring-up knob rather
  * than an interface:
  *
- *   unset / "identity"  the neutral matrix
+ *   unset               the tuning file's table decides, per frame
+ *   "identity"          the neutral matrix, which is what no correction is
  *   "swap"              red and blue exchanged, which is the visible proof
  *                       that the block reached the hardware
  *   nine integers       a Q11 matrix, row-major, comma separated
@@ -50,11 +54,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <optional>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <linux/media/samsung/exynos-becore-config.h>
@@ -150,11 +156,14 @@ bool rowsSumToOne(const Matrix &matrix)
 	return true;
 }
 
-Matrix selectMatrix()
+std::optional<Matrix> selectMatrix()
 {
 	const char *env = getenv("EXYNOS_BECORE_CCM");
 
-	if (!env || !strcmp(env, "identity"))
+	if (!env)
+		return {};
+
+	if (!strcmp(env, "identity"))
 		return kIdentity;
 
 	if (!strcmp(env, "swap"))
@@ -165,19 +174,44 @@ Matrix selectMatrix()
 		LOG(IPAExynosBECore, Error)
 			<< "EXYNOS_BECORE_CCM=" << env
 			<< " is not \"identity\", \"swap\" or nine integers;"
-			   " using the identity";
-		return kIdentity;
+			   " using the tuning file";
+		return {};
 	}
 
 	if (!rowsSumToOne(matrix)) {
 		LOG(IPAExynosBECore, Error)
 			<< "EXYNOS_BECORE_CCM=" << env
 			<< " has a row that does not sum to " << kOne
-			<< ", which the driver refuses; using the identity";
-		return kIdentity;
+			<< ", which the driver refuses; using the tuning file";
+		return {};
 	}
 
 	return matrix;
+}
+
+/*
+ * Nine floats to the block's signed Q11, with each row summing to exactly
+ * 2048 -- the driver's one refusal, and what keeps the matrix
+ * neutral-preserving.
+ *
+ * Two coefficients are rounded and the third is whatever closes the row, which
+ * is the vendor's own renormalisation. Rounding all three independently misses
+ * 2048 often enough that the driver would refuse roughly one buffer in three.
+ */
+Matrix encodeMatrix(const std::array<float, EXYNOS_BECORE_CCM_COEFFICIENTS> &matrix)
+{
+	Matrix out = {};
+
+	for (unsigned int row = 0; row < 3; row++) {
+		int a = std::lround(matrix[row * 3] * kOne);
+		int b = std::lround(matrix[row * 3 + 1] * kOne);
+
+		out[row * 3] = a;
+		out[row * 3 + 1] = b;
+		out[row * 3 + 2] = kOne - a - b;
+	}
+
+	return out;
 }
 
 using ToneCurve = std::array<std::array<uint16_t, EXYNOS_BECORE_GAMMA_POINTS>,
@@ -297,6 +331,246 @@ std::optional<ShadingGrid> parseShading(const ValueNode &node)
 	return grid;
 }
 
+/*
+ * The colour correction table, out of the tuning file's `colour_matrices`
+ * node: brightness bands, each holding colour temperature regions, each
+ * holding one 3x3 matrix of floats whose rows sum to 1.
+ *
+ * Both axes overlap and both are stored from the bottom up, which is what
+ * overlap() below relies on and what parseMatrices() checks.
+ */
+struct Region {
+	int32_t low;
+	int32_t high;
+	std::array<float, EXYNOS_BECORE_CCM_COEFFICIENTS> matrix;
+};
+
+struct Band {
+	int32_t low;
+	int32_t high;
+	std::vector<Region> regions;
+};
+
+struct Illuminant {
+	int32_t cct;
+	double rg;
+	double bg;
+};
+
+/*
+ * Both axes are searched the same way, so the search is written once. It is
+ * `ghawb::FindIndexInOverlapRange`: stop on the first entry whose range holds
+ * the value, take the next one too if that holds it as well, and clamp to the
+ * nearest entry outside either end.
+ *
+ * The fraction runs from the lower entry towards the higher one, zero at the
+ * bottom of the overlap and one at the top, so the matrix is continuous
+ * wherever two ranges meet. Getting that direction wrong is not an error
+ * anybody would see: it interpolates just as smoothly, backwards.
+ */
+template<typename T>
+std::tuple<const T *, const T *, double> overlap(const std::vector<T> &entries,
+						 double value)
+{
+	const T *end = &entries.back();
+
+	for (const T &entry : entries) {
+		if (value > entry.high)
+			continue;
+		if (value < entry.low)
+			break;
+
+		const T *next = &entry + 1;
+		if (next <= end && value >= next->low && value <= next->high) {
+			double width = entry.high - next->low;
+			if (width <= 0.0)
+				return { &entry, next, 0.5 };
+			return { &entry, next, (value - next->low) / width };
+		}
+
+		return { &entry, &entry, 0.0 };
+	}
+
+	/*
+	 * Below the lowest range, above the highest, or in a gap these tables
+	 * do not have. Clamp, which is what the vendor's search does at either
+	 * end -- so a warm illuminant in the brightest band, whose only regions
+	 * are daylight, gets a daylight matrix rather than falling through to a
+	 * dimmer band.
+	 */
+	if (value < entries.front().low)
+		return { &entries.front(), &entries.front(), 0.0 };
+
+	const T *below = &entries.front();
+	for (const T &entry : entries)
+		if (value >= entry.low)
+			below = &entry;
+
+	return { below, below, 0.0 };
+}
+
+std::optional<std::vector<Illuminant>> parseLocus(const ValueNode &node)
+{
+	std::vector<Illuminant> locus;
+
+	for (const auto &point : node.asList()) {
+		auto cct = point["cct"].get<int32_t>();
+		const ValueNode &chromaticity = point["chromaticity"];
+
+		if (!cct || chromaticity.size() != 2) {
+			LOG(IPAExynosBECore, Error)
+				<< "illuminant_locus wants a cct and two"
+				   " chromaticities per point";
+			return {};
+		}
+
+		auto rg = chromaticity[0].get<double>();
+		auto bg = chromaticity[1].get<double>();
+		if (!rg || !bg || *rg <= 0.0 || *bg <= 0.0) {
+			LOG(IPAExynosBECore, Error)
+				<< "illuminant_locus[" << locus.size()
+				<< "] has a chromaticity that is not positive";
+			return {};
+		}
+
+		/*
+		 * The projection walks this as a polyline, so it has to be
+		 * sorted -- an unsorted locus does not fail, it returns a
+		 * colour temperature from the wrong segment.
+		 */
+		if (!locus.empty() && *cct <= locus.back().cct) {
+			LOG(IPAExynosBECore, Error)
+				<< "illuminant_locus is not sorted at " << *cct
+				<< " K";
+			return {};
+		}
+
+		locus.push_back({ *cct, *rg, *bg });
+	}
+
+	if (locus.size() < 2) {
+		LOG(IPAExynosBECore, Error)
+			<< "illuminant_locus has " << locus.size()
+			<< " points, which is not a polyline";
+		return {};
+	}
+
+	return locus;
+}
+
+/* Both axes, checked the same way: sane ranges, sorted by their lower bound. */
+template<typename T>
+bool rangesAscend(const std::vector<T> &entries, const char *what)
+{
+	int32_t previous = std::numeric_limits<int32_t>::min();
+
+	for (const T &entry : entries) {
+		if (entry.low > entry.high) {
+			LOG(IPAExynosBECore, Error)
+				<< what << " range " << entry.low << ".."
+				<< entry.high << " is inverted";
+			return false;
+		}
+		if (entry.low < previous) {
+			LOG(IPAExynosBECore, Error)
+				<< what << " range " << entry.low << ".."
+				<< entry.high << " is out of order";
+			return false;
+		}
+		previous = entry.low;
+	}
+
+	return !entries.empty();
+}
+
+std::optional<std::array<float, EXYNOS_BECORE_CCM_COEFFICIENTS>>
+parseCoefficients(const ValueNode &node)
+{
+	std::array<float, EXYNOS_BECORE_CCM_COEFFICIENTS> matrix;
+	unsigned int i = 0;
+
+	if (node.size() != matrix.size()) {
+		LOG(IPAExynosBECore, Error)
+			<< "a colour matrix has " << node.size()
+			<< " coefficients, not " << matrix.size();
+		return {};
+	}
+
+	for (const auto &cell : node.asList()) {
+		auto value = cell.get<float>();
+		if (!value) {
+			LOG(IPAExynosBECore, Error)
+				<< "a colour matrix coefficient is not a number";
+			return {};
+		}
+		matrix[i++] = *value;
+	}
+
+	/*
+	 * Neutral-preserving is the hardware's one constraint on this block,
+	 * and it has to hold on the floats before the encode can hold it on
+	 * the integers. A tenth of a per cent is the vendor's own tolerance --
+	 * its EnsureCcmRowSumToOne renormalises anything looser.
+	 */
+	for (unsigned int row = 0; row < 3; row++) {
+		float sum = matrix[row * 3] + matrix[row * 3 + 1] +
+			    matrix[row * 3 + 2];
+
+		if (std::abs(sum - 1.0f) > 0.001f) {
+			LOG(IPAExynosBECore, Error)
+				<< "a colour matrix row sums to " << sum
+				<< ", not 1";
+			return {};
+		}
+	}
+
+	return matrix;
+}
+
+std::optional<std::vector<Band>> parseMatrices(const ValueNode &node)
+{
+	std::vector<Band> bands;
+
+	for (const auto &entry : node.asList()) {
+		const ValueNode &range = entry["bv"];
+		if (range.size() != 2) {
+			LOG(IPAExynosBECore, Error)
+				<< "a band's bv is not two numbers";
+			return {};
+		}
+
+		Band band = { range[0].get<int32_t>(0),
+			      range[1].get<int32_t>(0), {} };
+
+		for (const auto &child : entry["regions"].asList()) {
+			const ValueNode &cct = child["cct"];
+			if (cct.size() != 2) {
+				LOG(IPAExynosBECore, Error)
+					<< "a region's cct is not two numbers";
+				return {};
+			}
+
+			auto matrix = parseCoefficients(child["matrix"]);
+			if (!matrix)
+				return {};
+
+			band.regions.push_back({ cct[0].get<int32_t>(0),
+						 cct[1].get<int32_t>(0),
+						 *matrix });
+		}
+
+		if (!rangesAscend(band.regions, "cct"))
+			return {};
+
+		bands.push_back(std::move(band));
+	}
+
+	if (!rangesAscend(bands, "bv"))
+		return {};
+
+	return bands;
+}
+
 } /* namespace */
 
 class IPAExynosBECore : public IPAExynosBECoreInterface
@@ -317,14 +591,47 @@ public:
 			  const ControlList &sensorControls) override;
 
 private:
-	void updateExposure(const exynos_ispfe_stats_ae &ae,
-			    const ControlList &sensorControls);
+	void updateExposure(const exynos_ispfe_stats_ae &ae);
 	void updateWhiteBalance(const exynos_ispfe_stats_awb &awb);
+	void updateColour();
+
+	double brightnessValue() const;
+	double colourTemperature() const;
 
 	int loadTuning(const std::string &path);
 
 	std::map<unsigned int, MappedFrameBuffer> buffers_;
 	Matrix matrix_ = kIdentity;
+
+	/*
+	 * The bring-up knob, when the environment set one. It is not a default:
+	 * an unset variable means the tuning file's table decides, and only a
+	 * variable that parses replaces it.
+	 */
+	std::optional<Matrix> override_;
+
+	/*
+	 * The vendor's colour correction table and the locus that indexes it.
+	 * Empty is not a failure -- it means this IPA sends the identity, which
+	 * is what it did before there was a table at all.
+	 */
+	std::vector<Band> bands_;
+	std::vector<Illuminant> locus_;
+	double aperture_ = 0.0;
+	double baseIso_ = 0.0;
+
+	/* One line of readout, in seconds, from the sensor's own timing. */
+	double lineDuration_ = 0.0;
+
+	/*
+	 * What the frame the last statistics came from was actually taken at,
+	 * as opposed to what the loops have since asked for. The brightness
+	 * value is a property of that frame and has to be computed from its own
+	 * exposure, gain and luma or it describes no frame at all.
+	 */
+	int32_t meteredExposure_ = 0;
+	int32_t meteredGain_ = 0;
+	double luma_ = 0.0;
 
 	/*
 	 * The grade, when a tuning file carried one. Empty is not a failure and
@@ -397,13 +704,19 @@ int IPAExynosBECore::init(const IPASettings &settings)
 	if (ret)
 		return ret;
 
-	matrix_ = selectMatrix();
-
-	LOG(IPAExynosBECore, Info)
-		<< "Colour matrix Q11 [" << matrix_[0] << " " << matrix_[1]
-		<< " " << matrix_[2] << "; " << matrix_[3] << " " << matrix_[4]
-		<< " " << matrix_[5] << "; " << matrix_[6] << " " << matrix_[7]
-		<< " " << matrix_[8] << "]";
+	override_ = selectMatrix();
+	if (override_) {
+		matrix_ = *override_;
+		LOG(IPAExynosBECore, Info)
+			<< "Colour matrix Q11 stated [" << matrix_[0] << " "
+			<< matrix_[1] << " " << matrix_[2] << "; " << matrix_[3]
+			<< " " << matrix_[4] << " " << matrix_[5] << "; "
+			<< matrix_[6] << " " << matrix_[7] << " " << matrix_[8]
+			<< "]";
+	} else if (bands_.empty()) {
+		LOG(IPAExynosBECore, Warning)
+			<< "No colour matrices; the picture will be uncorrected";
+	}
 
 	return 0;
 }
@@ -490,6 +803,53 @@ int IPAExynosBECore::loadTuning(const std::string &path)
 				       EXYNOS_ISPFE_WB_GAINS]
 		<< ", red corner " << (*shading_)[0];
 
+	/*
+	 * The colour matrices and the locus that indexes them come as a pair --
+	 * a table nothing can find an entry in is not a table -- so either both
+	 * are present or neither is.
+	 */
+	if (!data->contains("colour_matrices")) {
+		LOG(IPAExynosBECore, Warning)
+			<< "Tuning file " << path << " carries no colour"
+			   " matrices; the colours will be uncorrected";
+		return 0;
+	}
+
+	const ValueNode &colour = (*data)["colour_matrices"];
+
+	aperture_ = colour["aperture"].get<double>(0.0);
+	baseIso_ = colour["base_iso"].get<double>(0.0);
+	if (aperture_ <= 0.0 || baseIso_ <= 0.0) {
+		LOG(IPAExynosBECore, Error)
+			<< "colour_matrices wants a positive aperture and"
+			   " base_iso to index its bands by";
+		return -EINVAL;
+	}
+
+	auto bands = parseMatrices(colour["bands"]);
+	if (!bands)
+		return -EINVAL;
+
+	auto locus = parseLocus((*data)["illuminant_locus"]);
+	if (!locus)
+		return -EINVAL;
+
+	bands_ = std::move(*bands);
+	locus_ = std::move(*locus);
+
+	unsigned int regions = 0;
+	for (const Band &band : bands_)
+		regions += band.regions.size();
+
+	LOG(IPAExynosBECore, Info)
+		<< "Colour matrices from " << path << ": " << bands_.size()
+		<< " brightness bands over " << bands_.front().low << ".."
+		<< bands_.back().high << " holding " << regions
+		<< " matrices, on a locus of " << locus_.size()
+		<< " illuminants from " << locus_.front().cct << " to "
+		<< locus_.back().cct << " K, at f/" << aperture_ << " and ISO "
+		<< baseIso_ << " at unit gain";
+
 	return 0;
 }
 
@@ -532,9 +892,33 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo)
 	gain_ = gain->second.def().get<int32_t>();
 	haveExposure_ = false;
 
+	meteredExposure_ = exposure_;
+	meteredGain_ = gain_;
+	luma_ = 0.0;
+
+	/*
+	 * Exposure reaches this IPA in lines, and the brightness value that
+	 * indexes the colour table wants seconds. The sensor's own timing is
+	 * the conversion, and it is a property of the mode rather than of the
+	 * frame: this readout runs at a fixed line length, so the two extents
+	 * are equal and either would do.
+	 */
+	const IPACameraSensorInfo &info = configInfo.sensorInfo;
+	if (info.pixelRate && info.minLineLength)
+		lineDuration_ = info.minLineLength / double(info.pixelRate);
+	else
+		lineDuration_ = 0.0;
+
+	if (info.minLineLength != info.maxLineLength)
+		LOG(IPAExynosBECore, Warning)
+			<< "The line length varies over " << info.minLineLength
+			<< ".." << info.maxLineLength
+			<< "; the brightness value assumes the shortest";
+
 	LOG(IPAExynosBECore, Info)
 		<< "Exposure " << exposureMin_ << ".." << exposureMax_
-		<< ", analogue gain " << gainMin_ << ".." << gainMax_;
+		<< ", analogue gain " << gainMin_ << ".." << gainMax_
+		<< ", line " << lineDuration_ * 1e6 << " us";
 
 	return 0;
 }
@@ -550,8 +934,7 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo)
  * mean is sum over usable_count and regions that saw nothing usable drop out
  * on their own.
  */
-void IPAExynosBECore::updateExposure(const exynos_ispfe_stats_ae &ae,
-				     const ControlList &sensorControls)
+void IPAExynosBECore::updateExposure(const exynos_ispfe_stats_ae &ae)
 {
 	constexpr double kDamping = 0.35;
 	static const bool off = getenv("EXYNOS_BECORE_AGC_OFF");
@@ -624,20 +1007,25 @@ void IPAExynosBECore::updateExposure(const exynos_ispfe_stats_ae &ae,
 	double luma = total / weight / kMax;
 	LOG(IPAExynosBECore, Debug)
 		<< "Grid mean " << (total / weight) << " units";
+
+	/*
+	 * How far this frame sits from an 18% grey card is the fourth term of
+	 * the brightness value, so it is kept whether or not the loop runs.
+	 */
+	luma_ = luma;
+
 	if (off)
 		return;
 	if (luma <= 0.0)
 		luma = 1.0 / kMax;
 
 	/*
-	 * Where the sensor actually is, rather than where this last asked it to
-	 * be: the controls come back from the frame the statistics were metered
-	 * from, so a step is taken against what produced them.
+	 * Step against where the sensor actually was, rather than where this
+	 * last asked it to be. processStats() read that back from the frame the
+	 * statistics were metered from.
 	 */
-	if (sensorControls.contains(V4L2_CID_EXPOSURE))
-		exposure_ = sensorControls.get(V4L2_CID_EXPOSURE).get<int32_t>();
-	if (sensorControls.contains(V4L2_CID_ANALOGUE_GAIN))
-		gain_ = sensorControls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
+	exposure_ = meteredExposure_;
+	gain_ = meteredGain_;
 
 	double want = kTarget / luma;
 	want = 1.0 + (want - 1.0) * kDamping;
@@ -738,6 +1126,141 @@ void IPAExynosBECore::updateWhiteBalance(const exynos_ispfe_stats_awb &awb)
 		<< ")";
 }
 
+/*
+ * The scene's brightness, on the scale the vendor's colour table is indexed by.
+ *
+ * `ghawb::CalculateBrightnessValue`: an ordinary APEX brightness value with a
+ * fourth term. The first three are the textbook `Av + Tv - Sv`, with 0.32 the
+ * APEX speed constant; the fourth is the measured frame luma against an 18%
+ * grey card, which is what makes this a statement about the *scene* rather
+ * than an arithmetic restatement of the exposure. Then `(bv + 32) * 32`, which
+ * lifts the photographic range positive and gives it 1/32-stop resolution.
+ *
+ * The aperture and the sensitivity at unit gain come from the tuning file: they
+ * are properties of this camera, they are not in any control, and the value is
+ * meaningless without them.
+ *
+ * **The fourth term is the weakest of the four.** The vendor takes its luma
+ * from the white balance grid, which is metered before the gains, and
+ * normalises it by a bit depth it is told. This takes it from the exposure
+ * grid, which is metered *after* the gains and the shading, and normalises it
+ * by a full scale that is itself inferred -- see updateExposure(). Both errors
+ * are a scale factor on one term of a sum of logarithms, so both are a constant
+ * offset in stops, and the bands are 4 to 6 stops wide with 1.5-stop overlaps.
+ * Worth knowing before reading a bv in the log as a measurement.
+ */
+double IPAExynosBECore::brightnessValue() const
+{
+	double time = meteredExposure_ * lineDuration_;
+	double iso = baseIso_ * camHelper_->gain(meteredGain_);
+
+	if (time <= 0.0 || iso <= 0.0 || aperture_ <= 0.0)
+		return 0.0;
+
+	double bv = 2 * std::log2(aperture_) + std::log2(1.0 / time) -
+		    std::log2(0.32 * iso);
+
+	if (luma_ > 0.0)
+		bv += std::log2(luma_ / 0.18);
+
+	return std::max(0.0, (bv + 32.0) * 32.0);
+}
+
+/*
+ * The illuminant, as a colour temperature, from the gains this IPA is sending.
+ *
+ * The white balance grid is metered *before* the gains, so the estimate those
+ * gains carry is the illuminant itself: their reciprocals are the raw R/G and
+ * B/G a neutral surface produces under it. Reading them back rather than the
+ * grid also means the temperature inherits the same damping, so it lags with
+ * the colour rather than twitching ahead of it.
+ *
+ * Projection is onto the calibrated locus, in log chromaticity because B/G
+ * spans a decade across it and a linear metric would let the blue end decide
+ * every answer.
+ */
+double IPAExynosBECore::colourTemperature() const
+{
+	double rg = double(EXYNOS_ISPFE_WB_GAIN_ONE) /
+		    std::max<uint32_t>(wbGains_[EXYNOS_ISPFE_WB_RED], 1);
+	double bg = double(EXYNOS_ISPFE_WB_GAIN_ONE) /
+		    std::max<uint32_t>(wbGains_[EXYNOS_ISPFE_WB_BLUE], 1);
+
+	double measured[2] = { std::log(rg), std::log(bg) };
+	double best = -1.0;
+	double cct = locus_.front().cct;
+
+	for (unsigned int i = 0; i + 1 < locus_.size(); i++) {
+		const Illuminant &a = locus_[i];
+		const Illuminant &b = locus_[i + 1];
+		double pa[2] = { std::log(a.rg), std::log(a.bg) };
+		double d[2] = { std::log(b.rg) - pa[0], std::log(b.bg) - pa[1] };
+		double length = d[0] * d[0] + d[1] * d[1];
+		double t = 0.0;
+
+		if (length > 0.0)
+			t = std::clamp(((measured[0] - pa[0]) * d[0] +
+					(measured[1] - pa[1]) * d[1]) / length,
+				       0.0, 1.0);
+
+		double dx = measured[0] - (pa[0] + t * d[0]);
+		double dy = measured[1] - (pa[1] + t * d[1]);
+		double distance = std::hypot(dx, dy);
+
+		if (best < 0.0 || distance < best) {
+			best = distance;
+			cct = a.cct + t * (b.cct - a.cct);
+		}
+	}
+
+	return cct;
+}
+
+/*
+ * The colour correction matrix for the scene the last statistics described.
+ *
+ * Two overlapping axes, walked from the bottom up, blending across each
+ * overlap. Nothing here is damped: both inputs already are -- the gains by
+ * updateWhiteBalance() and the exposure by the AGC -- and the table is
+ * continuous, so a scene drifting across a boundary drifts across the blend.
+ */
+void IPAExynosBECore::updateColour()
+{
+	if (override_ || bands_.empty())
+		return;
+
+	double bv = brightnessValue();
+	double cct = colourTemperature();
+
+	auto [band, upper, weight] = overlap(bands_, bv);
+	auto pick = [cct](const Band *from) {
+		auto [region, next, t] = overlap(from->regions, cct);
+		std::array<float, EXYNOS_BECORE_CCM_COEFFICIENTS> matrix;
+
+		for (unsigned int i = 0; i < matrix.size(); i++)
+			matrix[i] = region->matrix[i] +
+				    (next->matrix[i] - region->matrix[i]) * t;
+
+		return matrix;
+	};
+
+	auto matrix = pick(band);
+	if (upper != band) {
+		auto above = pick(upper);
+		for (unsigned int i = 0; i < matrix.size(); i++)
+			matrix[i] += (above[i] - matrix[i]) * weight;
+	}
+
+	matrix_ = encodeMatrix(matrix);
+
+	LOG(IPAExynosBECore, Debug)
+		<< "bv " << bv << " cct " << cct << " K: bv " << band->low
+		<< ".." << band->high << " -> Q11 [" << matrix_[0] << " "
+		<< matrix_[1] << " " << matrix_[2] << "; " << matrix_[3] << " "
+		<< matrix_[4] << " " << matrix_[5] << "; " << matrix_[6] << " "
+		<< matrix_[7] << " " << matrix_[8] << "]";
+}
+
 void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 				   const ControlList &sensorControls)
 {
@@ -764,11 +1287,25 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 	 * was capturing when it was queued. Either way there is nothing to
 	 * meter, and stepping the exposure on it would be stepping on noise.
 	 */
+	/*
+	 * Where the sensor actually was for this frame, rather than where the
+	 * loops have since asked it to be. Both the exposure step and the
+	 * brightness value are statements about the frame these statistics came
+	 * from, so both start here.
+	 */
+	if (sensorControls.contains(V4L2_CID_EXPOSURE))
+		meteredExposure_ = sensorControls.get(V4L2_CID_EXPOSURE).get<int32_t>();
+	if (sensorControls.contains(V4L2_CID_ANALOGUE_GAIN))
+		meteredGain_ = sensorControls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
+
 	if (stats->stats_type & EXYNOS_ISPFE_STATS_AE)
-		updateExposure(stats->ae, sensorControls);
+		updateExposure(stats->ae);
 
 	if (stats->stats_type & EXYNOS_ISPFE_STATS_AWB)
 		updateWhiteBalance(stats->awb);
+
+	/* Last, because it reads what both of those just decided. */
+	updateColour();
 
 	(void)request;
 }
