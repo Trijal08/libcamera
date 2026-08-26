@@ -104,7 +104,14 @@ int Agc::configure(IPAContext &context,
  */
 double Agc::meter(const exynos_ispfe_stats_ae &ae) const
 {
-	uint64_t sums[4] = {};
+	/*
+	 * Signed, because a region darker than the black level pedestal sums
+	 * below zero and the grid says so -- see the note on @sum in the uapi
+	 * header. Accumulating these unsigned turns each such region into about
+	 * 4.29 billion, and a loop metering through that drives the exposure to
+	 * the sensor's minimum and cannot climb out.
+	 */
+	int64_t sums[4] = {};
 	uint64_t counts[4] = {};
 
 	unsigned int rows = std::min<unsigned int>(ae.header.rows,
@@ -144,10 +151,7 @@ double Agc::meter(const exynos_ispfe_stats_ae &ae) const
 		return -1.0;
 
 	LOG(ExynosBECoreAgc, Debug)
-		<< "Grid mean " << (total / weight) << " units, sums "
-		<< sums[0] << "/" << sums[1] << "/" << sums[2] << "/" << sums[3]
-		<< ", counts " << counts[0] << "/" << counts[1] << "/"
-		<< counts[2] << "/" << counts[3];
+		<< "Grid mean " << (total / weight) << " units";
 
 	return total / weight / fullScale_;
 }
