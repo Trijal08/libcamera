@@ -290,6 +290,35 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	if (!stats || !(stats->stats_type & EXYNOS_ISPFE_STATS_AE))
 		return;
 
+	/*
+	 * The histogram, which the exposure loop does not use yet: what it is
+	 * for is the quantile constraints libipa's AgcMeanLuminance applies,
+	 * and adopting that is a separate step. Reported so that the decode is
+	 * checkable against a picture -- a distribution whose quantiles do not
+	 * move with the exposure would not be one.
+	 */
+	if (stats->stats_type & EXYNOS_ISPFE_STATS_HISTOGRAM) {
+		const exynos_ispfe_stats_histogram &h = stats->histogram;
+		const uint32_t *bins = h.bins[EXYNOS_ISPFE_HISTOGRAM_LUMA];
+		uint64_t total = h.total[EXYNOS_ISPFE_HISTOGRAM_LUMA];
+		uint64_t seen = 0;
+		unsigned int q[3] = {};
+		unsigned int at = 0;
+		static constexpr double kQuantiles[3] = { 0.5, 0.9, 0.99 };
+
+		for (unsigned int b = 0; b < EXYNOS_ISPFE_HISTOGRAM_BINS; b++) {
+			seen += bins[b];
+			while (at < 3 && total &&
+			       seen >= static_cast<uint64_t>(kQuantiles[at] * total))
+				q[at++] = b;
+		}
+
+		LOG(ExynosBECoreAgc, Debug)
+			<< "Luma histogram " << total << " samples, median bin "
+			<< q[0] << ", p90 " << q[1] << ", p99 " << q[2]
+			<< " of " << EXYNOS_ISPFE_HISTOGRAM_BINS;
+	}
+
 	double luma = meter(stats->ae);
 	if (luma < 0.0)
 		return;
