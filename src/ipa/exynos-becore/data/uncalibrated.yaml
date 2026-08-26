@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: CC0-1.0
+#
+# The BE-core IPA's fallback tuning: nothing.
+#
+# Written by scripts/libcamera-tuning-generate.sh; do not edit.
+#
+# A camera reaching this file has no calibration, and every block the IPA can
+# send falls back to the driver's own neutral default.  For the tone curve that
+# default is an identity, so the picture renders in very nearly linear light.
+# That is a visible cost and it is meant to be: it says a tuning file is
+# missing, where a borrowed grade would look like a working camera.
+%YAML 1.1
+---
+version: 1

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: CC0-1.0
 
+subdir('data')
+
 ipa_name = 'ipa_exynos_becore'
 
 exynos_becore_ipa_sources = files([
