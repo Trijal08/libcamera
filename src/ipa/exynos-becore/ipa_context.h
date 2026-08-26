@@ -76,6 +76,8 @@ struct IPAActiveState {
 		int32_t meteringMode;
 		int32_t constraintMode;
 		int32_t exposureMode;
+		int32_t flickerMode;
+		utils::Duration flickerPeriod;
 	} agc;
 
 	struct {
@@ -107,6 +109,8 @@ struct IPAFrameContext : public FrameContext {
 		int32_t meteringMode;
 		int32_t constraintMode;
 		int32_t exposureMode;
+		int32_t flickerMode;
+		utils::Duration flickerPeriod;
 	} agc;
 
 	struct {
