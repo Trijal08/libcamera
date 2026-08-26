@@ -139,6 +139,10 @@ public:
 	std::unique_ptr<V4L2VideoDevice> stats_;
 	std::unique_ptr<DelayedControls> delayedCtrls_;
 
+	/* What the IPA's algorithms take, merged into the camera's own list. */
+	ControlInfoMap ipaControls_;
+	void updateControls();
+
 	/*
 	 * The sensor's own line timing, kept so that this file can report a
 	 * frame's exposure in microseconds rather than as the line count it
@@ -358,7 +362,37 @@ int ExynosBECoreCameraData::loadIPA()
 		ipa_->configurationFile(sensor_->model() + ".yaml",
 					"uncalibrated.yaml");
 
-	return ipa_->init(IPASettings{ tuningFile, sensor_->model() });
+	IPACameraSensorInfo sensorInfo{};
+	int ret = sensor_->sensorInfo(&sensorInfo);
+	if (ret)
+		return ret;
+
+	ret = ipa_->init(IPASettings{ tuningFile, sensor_->model() },
+			 sensorInfo, sensor_->controls(), &ipaControls_);
+	if (ret)
+		return ret;
+
+	updateControls();
+
+	return 0;
+}
+
+/*
+ * The camera advertises what the IPA's algorithms registered.
+ *
+ * Rebuilt twice: once here at match, so that an application can list the
+ * controls before it configures anything, and again after every
+ * configuration -- most of the ranges are the sensor's and do not exist until
+ * one names it.
+ */
+void ExynosBECoreCameraData::updateControls()
+{
+	ControlInfoMap::Map controls;
+
+	for (const auto &control : ipaControls_)
+		controls[control.first] = control.second;
+
+	controlInfo_ = ControlInfoMap(std::move(controls), controls::controls);
 }
 
 /*
@@ -760,9 +794,11 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 					      ipaConfig.sensorInfo.pixelRate
 				    : 0.0s;
 
-		ret = data->ipa_->configure(ipaConfig);
+		ret = data->ipa_->configure(ipaConfig, &data->ipaControls_);
 		if (ret)
 			return ret;
+
+		data->updateControls();
 
 		V4L2DeviceFormat statsFormat;
 		statsFormat.fourcc = V4L2PixelFormat(V4L2_META_FMT_ISPFE_STATS);
@@ -933,6 +969,12 @@ int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 
 	unsigned int frame = data->frame_++;
 	data->frames_[frame] = { request, params, frontParams, buffer };
+
+	/*
+	 * What the application asked for on this request, before anything
+	 * composes the parameters that carry it.
+	 */
+	data->ipa_->queueRequest(frame, request->controls());
 
 	/*
 	 * Asynchronous: the buffers are queued from paramsComputed(), so that

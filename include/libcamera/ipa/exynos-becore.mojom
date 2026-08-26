@@ -10,15 +10,20 @@ struct IPAConfigInfo {
 };
 
 interface IPAExynosBECoreInterface {
-	init(libcamera.IPASettings settings) => (int32 ret);
+	init(libcamera.IPASettings settings,
+	     libcamera.IPACameraSensorInfo sensorInfo,
+	     libcamera.ControlInfoMap sensorControls)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
 	start() => (int32 ret);
 	stop();
 
-	configure(IPAConfigInfo configInfo) => (int32 ret);
+	configure(IPAConfigInfo configInfo)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
 
 	mapBuffers(array<libcamera.IPABuffer> buffers, bool readOnly);
 	unmapBuffers(array<libcamera.IPABuffer> buffers);
 
+	[async] queueRequest(uint32 request, libcamera.ControlList controls);
 	[async] fillParams(uint32 request, uint32 bufferId,
 			   uint32 frontEndBufferId);
 	[async] processStats(uint32 request, uint32 bufferId,
