@@ -7,6 +7,10 @@
 
 #pragma once
 
+#include <vector>
+
+#include <libcamera/control_ids.h>
+
 #include "algorithm.h"
 
 namespace libcamera {
@@ -31,9 +35,26 @@ public:
 		     const exynos_ispfe_stats_buffer *stats,
 		     ControlList &metadata) override;
 
+	void queueRequest(IPAContext &context, const uint32_t frame,
+			  IPAFrameContext &frameContext,
+			  const ControlList &controls) override;
+
 private:
 	double meter(const exynos_ispfe_stats_ae &ae) const;
+	void buildWeights(unsigned int rows, unsigned int columns) const;
+	void registerControls(IPAContext &context) const;
 
+	/*
+	 * A weight per metering region, rebuilt when the mode or the grid
+	 * changes. Mutable because metering is logically const and this is a
+	 * cache of what the mode means at this grid size.
+	 */
+	mutable std::vector<double> weights_;
+	mutable unsigned int weightRows_ = 0;
+	mutable unsigned int weightColumns_ = 0;
+	mutable int32_t weightMode_ = -1;
+
+	int32_t mode_ = controls::MeteringMatrix;
 	double target_ = 0.34;
 	double damping_ = 0.35;
 	double fullScale_ = 16383.0;

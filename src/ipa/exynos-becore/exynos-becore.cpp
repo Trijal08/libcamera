@@ -86,15 +86,20 @@ class IPAExynosBECore : public IPAExynosBECoreInterface, public Module
 public:
 	IPAExynosBECore();
 
-	int init(const IPASettings &settings) override;
+	int init(const IPASettings &settings,
+		 const IPACameraSensorInfo &sensorInfo,
+		 const ControlInfoMap &sensorControls,
+		 ControlInfoMap *ipaControls) override;
 	int start() override;
 	void stop() override;
 
-	int configure(const IPAConfigInfo &configInfo) override;
+	int configure(const IPAConfigInfo &configInfo,
+		      ControlInfoMap *ipaControls) override;
 
 	void mapBuffers(const std::vector<IPABuffer> &buffers, bool readOnly) override;
 	void unmapBuffers(const std::vector<IPABuffer> &buffers) override;
 
+	void queueRequest(uint32_t request, const ControlList &controls) override;
 	void fillParams(uint32_t request, uint32_t bufferId,
 			uint32_t frontEndBufferId) override;
 	void processStats(uint32_t request, uint32_t bufferId,
@@ -105,6 +110,8 @@ protected:
 
 private:
 	void setControls();
+	int describeSensor(const IPACameraSensorInfo &info,
+			   const ControlInfoMap &controls);
 
 	std::map<unsigned int, MappedFrameBuffer> buffers_;
 
@@ -143,8 +150,67 @@ std::string IPAExynosBECore::logPrefix() const
  * light, which looks wrong in a way that says "this camera has no calibration"
  * rather than quietly borrowing another one's.
  */
-int IPAExynosBECore::init(const IPASettings &settings)
+/*
+ * What the sensor can do, which both init() and configure() need: the first so
+ * that a camera advertises real control ranges before anything configures it,
+ * the second because a mode change moves the line duration under them.
+ */
+int IPAExynosBECore::describeSensor(const IPACameraSensorInfo &info,
+				    const ControlInfoMap &controls)
 {
+	IPASessionConfiguration &config = context_.configuration;
+
+	auto exposure = controls.find(V4L2_CID_EXPOSURE);
+	auto gain = controls.find(V4L2_CID_ANALOGUE_GAIN);
+	if (exposure == controls.end() || gain == controls.end()) {
+		LOG(IPAExynosBECore, Error)
+			<< "The sensor has no exposure or gain control";
+		return -EINVAL;
+	}
+
+	context_.sensorControls = controls;
+
+	config.sensor.minExposure = exposure->second.min().get<int32_t>();
+	config.sensor.maxExposure = exposure->second.max().get<int32_t>();
+	config.sensor.defExposure = exposure->second.def().get<int32_t>();
+	config.sensor.minGainCode = gain->second.min().get<int32_t>();
+	config.sensor.maxGainCode = gain->second.max().get<int32_t>();
+	config.sensor.defGainCode = gain->second.def().get<int32_t>();
+
+	/*
+	 * Exposure reaches this IPA in lines, and both the controls it
+	 * advertises and the brightness value that indexes the colour table
+	 * want seconds. The sensor's own timing is the conversion, and it is a
+	 * property of the mode rather than of the frame: this readout runs at a
+	 * fixed line length, so the two extents are equal and either would do.
+	 */
+	config.sensor.lineDuration = info.pixelRate
+				   ? info.minLineLength * 1.0s / info.pixelRate
+				   : 0.0s;
+
+	if (info.minLineLength != info.maxLineLength)
+		LOG(IPAExynosBECore, Warning)
+			<< "The line length varies over " << info.minLineLength
+			<< ".." << info.maxLineLength
+			<< "; the brightness value assumes the shortest";
+
+	return 0;
+}
+
+int IPAExynosBECore::init(const IPASettings &settings,
+			  const IPACameraSensorInfo &sensorInfo,
+			  const ControlInfoMap &sensorControls,
+			  ControlInfoMap *ipaControls)
+{
+	/*
+	 * The algorithms register what they take as they are constructed, so
+	 * this is filled by createAlgorithms() below and published on every
+	 * path out -- including the ones that build no algorithms at all, where
+	 * an empty map is the honest answer rather than a stale one.
+	 */
+	auto publish = [&] { *ipaControls = ControlInfoMap(ControlInfoMap::Map(context_.ctrlMap),
+							   controls::controls); };
+
 	context_.camHelper =
 		CameraSensorHelperFactoryBase::create(settings.sensorModel);
 	if (!context_.camHelper) {
@@ -153,9 +219,14 @@ int IPAExynosBECore::init(const IPASettings &settings)
 		return -ENODEV;
 	}
 
+	int sensor = describeSensor(sensorInfo, sensorControls);
+	if (sensor)
+		return sensor;
+
 	if (settings.configurationFile.empty()) {
 		LOG(IPAExynosBECore, Warning)
 			<< "No tuning file; the picture will render linear";
+		publish();
 		return 0;
 	}
 
@@ -184,10 +255,14 @@ int IPAExynosBECore::init(const IPASettings &settings)
 		LOG(IPAExynosBECore, Warning)
 			<< "Tuning file " << settings.configurationFile
 			<< " lists no algorithms; nothing will be corrected";
+		publish();
 		return 0;
 	}
 
-	return createAlgorithms(context_, (*data)["algorithms"]);
+	int ret = createAlgorithms(context_, (*data)["algorithms"]);
+	publish();
+
+	return ret;
 }
 
 int IPAExynosBECore::start()
@@ -204,48 +279,19 @@ void IPAExynosBECore::stop()
 	context_.frameContexts.clear();
 }
 
-int IPAExynosBECore::configure(const IPAConfigInfo &configInfo)
+int IPAExynosBECore::configure(const IPAConfigInfo &configInfo,
+			       ControlInfoMap *ipaControls)
 {
-	const ControlInfoMap &controls = configInfo.sensorControls;
 	IPASessionConfiguration &config = context_.configuration;
 
-	context_.sensorControls = controls;
 	context_.frameContexts.clear();
 	context_.activeState = {};
 	haveFrame_ = false;
 
-	auto exposure = controls.find(V4L2_CID_EXPOSURE);
-	auto gain = controls.find(V4L2_CID_ANALOGUE_GAIN);
-	if (exposure == controls.end() || gain == controls.end()) {
-		LOG(IPAExynosBECore, Error)
-			<< "The sensor has no exposure or gain control";
-		return -EINVAL;
-	}
-
-	config.sensor.minExposure = exposure->second.min().get<int32_t>();
-	config.sensor.maxExposure = exposure->second.max().get<int32_t>();
-	config.sensor.defExposure = exposure->second.def().get<int32_t>();
-	config.sensor.minGainCode = gain->second.min().get<int32_t>();
-	config.sensor.maxGainCode = gain->second.max().get<int32_t>();
-	config.sensor.defGainCode = gain->second.def().get<int32_t>();
-
-	/*
-	 * Exposure reaches this IPA in lines, and the brightness value that
-	 * indexes the colour table wants seconds. The sensor's own timing is
-	 * the conversion, and it is a property of the mode rather than of the
-	 * frame: this readout runs at a fixed line length, so the two extents
-	 * are equal and either would do.
-	 */
-	const IPACameraSensorInfo &info = configInfo.sensorInfo;
-	config.sensor.lineDuration = info.pixelRate
-				   ? info.minLineLength * 1.0s / info.pixelRate
-				   : 0.0s;
-
-	if (info.minLineLength != info.maxLineLength)
-		LOG(IPAExynosBECore, Warning)
-			<< "The line length varies over " << info.minLineLength
-			<< ".." << info.maxLineLength
-			<< "; the brightness value assumes the shortest";
+	int sensor = describeSensor(configInfo.sensorInfo,
+				    configInfo.sensorControls);
+	if (sensor)
+		return sensor;
 
 	LOG(IPAExynosBECore, Info)
 		<< "Exposure " << config.sensor.minExposure << ".."
@@ -261,6 +307,14 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo)
 		if (ret)
 			return ret;
 	}
+
+	/*
+	 * Republished, because most of these only become real here: an
+	 * exposure range is the sensor's, and the sensor is not known until a
+	 * configuration names it.
+	 */
+	*ipaControls = ControlInfoMap(ControlInfoMap::Map(context_.ctrlMap),
+				      controls::controls);
 
 	return 0;
 }
@@ -284,12 +338,23 @@ void IPAExynosBECore::unmapBuffers(const std::vector<IPABuffer> &buffers)
 }
 
 /*
- * The parameters for one frame, and the metadata describing it.
+ * The frame an application just asked for, and what it asked for on it.
  *
- * There is no queueRequest() step in this interface yet, so the frame context
- * is allocated here. That costs nothing today -- no application control reaches
- * this IPA -- and it is where the alloc would move from when one does.
+ * This is where a frame context begins, so that a control set on a request
+ * reaches the algorithms before they compose that request's parameters.
  */
+void IPAExynosBECore::queueRequest(uint32_t request, const ControlList &controls)
+{
+	IPAFrameContext &frameContext = context_.frameContexts.alloc(request);
+
+	for (const auto &a : algorithms()) {
+		Algorithm *algo = static_cast<Algorithm *>(a.get());
+
+		algo->queueRequest(context_, request, frameContext, controls);
+	}
+}
+
+/* The parameters for one frame, and the metadata describing it. */
 void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 				 uint32_t frontEndBufferId)
 {
@@ -304,7 +369,7 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 		return;
 	}
 
-	IPAFrameContext &frameContext = context_.frameContexts.alloc(request);
+	IPAFrameContext &frameContext = context_.frameContexts.get(request);
 	frame_ = request;
 	haveFrame_ = true;
 
