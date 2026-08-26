@@ -11,11 +11,18 @@
  * a frame nobody sends parameters for is correct and flat: linear light, no
  * chroma lattice, no sharpening, no noise reduction.
  *
- * Two blocks are sent per frame, and they are two different kinds of thing:
+ * Four blocks are sent, and they are not all the same kind of thing:
  *
  * The **colour-correction matrix** is policy. It should be white balance's own
  * output; nothing measures an illuminant well enough for that yet, so it is
  * stated.
+ *
+ * The **lens shading grid** is the other kind of calibration: per unit and per
+ * readout, and the only stage in the graph that corrects shading. It is sent
+ * once per streaming session rather than per frame, because it does not move
+ * with the scene and it is 6,600 bytes. What ships is the *golden* module's
+ * factory calibration, which is measurably not what the vendor stack programs
+ * for this unit -- the tuning file says so where it is written down.
  *
  * The **output tone curve** is a calibration -- the same 65 knots on all three
  * of the phone's cameras and in all eighteen captured programs -- and it comes
@@ -233,6 +240,63 @@ std::optional<ToneCurve> parseToneCurve(const ValueNode &node)
 	return curve;
 }
 
+constexpr unsigned int kShadingRowValues =
+	EXYNOS_ISPFE_LSC_COLUMNS * EXYNOS_ISPFE_WB_GAINS;
+
+using ShadingGrid = std::array<uint16_t,
+			       EXYNOS_ISPFE_LSC_ROWS * kShadingRowValues>;
+
+/*
+ * The lens shading gain grid, out of the tuning file's `lens_shading` node:
+ * 25 rows of 33 points of four unsigned Q12 gains, R, Gr, Gb, B.
+ *
+ * A gain below unity is a channel being turned *down*, which no shading
+ * correction wants and which the driver refuses, so it is caught here for the
+ * same reason the tone curve's checks are.
+ */
+std::optional<ShadingGrid> parseShading(const ValueNode &node)
+{
+	ShadingGrid grid;
+	unsigned int row = 0;
+
+	if (node.size() != EXYNOS_ISPFE_LSC_ROWS) {
+		LOG(IPAExynosBECore, Error)
+			<< "lens_shading has " << node.size() << " rows, not "
+			<< EXYNOS_ISPFE_LSC_ROWS;
+		return {};
+	}
+
+	for (const auto &line : node.asList()) {
+		unsigned int i = 0;
+
+		if (line.size() != kShadingRowValues) {
+			LOG(IPAExynosBECore, Error)
+				<< "lens_shading row " << row << " has "
+				<< line.size() << " values, not "
+				<< kShadingRowValues;
+			return {};
+		}
+
+		for (const auto &cell : line.asList()) {
+			auto value = cell.get<uint16_t>();
+
+			if (!value || *value < EXYNOS_ISPFE_LSC_GAIN_ONE) {
+				LOG(IPAExynosBECore, Error)
+					<< "lens_shading[" << row << "]["
+					<< i << "] is not a gain of at least "
+					<< EXYNOS_ISPFE_LSC_GAIN_ONE;
+				return {};
+			}
+
+			grid[row * kShadingRowValues + i++] = *value;
+		}
+
+		row++;
+	}
+
+	return grid;
+}
+
 } /* namespace */
 
 class IPAExynosBECore : public IPAExynosBECoreInterface
@@ -268,6 +332,18 @@ private:
 	 * all, and the driver's own identity default stands.
 	 */
 	std::optional<ToneCurve> toneCurve_;
+
+	/*
+	 * The shading grid, and whether this streaming session has sent it yet.
+	 *
+	 * Sent once per session rather than per frame, which is what the block
+	 * asks for in as many words: it is a calibration of one unit at one
+	 * readout, it does not move with the scene, and at 6,600 bytes it is by
+	 * far the largest thing a parameters buffer here carries. The driver
+	 * keeps the last grid it was given, so one buffer holds for the stream.
+	 */
+	std::optional<ShadingGrid> shading_;
+	bool shadingSent_ = false;
 
 	/*
 	 * The sensor's own control map, kept because a ControlList sent back to
@@ -396,11 +472,36 @@ int IPAExynosBECore::loadTuning(const std::string &path)
 		<< red[1] << " " << red[2] << " .. " << red[red.size() - 3]
 		<< " " << red[red.size() - 2] << " " << red[red.size() - 1];
 
+	if (!data->contains("lens_shading")) {
+		LOG(IPAExynosBECore, Warning)
+			<< "Tuning file " << path << " carries no shading grid;"
+			   " the corners will be dark";
+		return 0;
+	}
+
+	shading_ = parseShading((*data)["lens_shading"]);
+	if (!shading_)
+		return -EINVAL;
+
+	LOG(IPAExynosBECore, Info)
+		<< "Shading grid Q12 from " << path << ": centre "
+		<< (*shading_)[(EXYNOS_ISPFE_LSC_ROWS / 2) * kShadingRowValues +
+			       (EXYNOS_ISPFE_LSC_COLUMNS / 2) *
+				       EXYNOS_ISPFE_WB_GAINS]
+		<< ", red corner " << (*shading_)[0];
+
 	return 0;
 }
 
 int IPAExynosBECore::start()
 {
+	/*
+	 * A new stream gets the grid again. The driver's copy survives a
+	 * session, but nothing here should depend on that -- and re-sending one
+	 * buffer at the start of a capture costs nothing.
+	 */
+	shadingSent_ = false;
+
 	return 0;
 }
 
@@ -738,6 +839,15 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 
 	for (unsigned int i = 0; i < EXYNOS_ISPFE_WB_GAINS; i++)
 		wb->gains[i] = wbGains_[i];
+
+	if (shading_ && !shadingSent_) {
+		auto lsc = frontParams.block<ISPFEBlocks::LensShading>();
+		lsc.setEnabled(true);
+
+		memcpy(&lsc->gains[0][0][0], shading_->data(),
+		       shading_->size() * sizeof((*shading_)[0]));
+		shadingSent_ = true;
+	}
 
 	paramsComputed.emit(request, params.bytesused(),
 			    frontParams.bytesused());

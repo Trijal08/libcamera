@@ -83,12 +83,15 @@ public:
 /*
  * The front end has a parameters node of its own, with its own block numbering
  * -- two nodes on one media device, and the block type is only unique within a
- * buffer. One block type so far: the white balance gains, which are applied
- * before the front end meters, so they are both what balances the picture and
- * what the statistics are measured through.
+ * buffer. Two block types: the white balance gains, which are applied before
+ * the front end meters, so they are both what balances the picture and what
+ * the statistics are measured through; and the lens shading grid, which is the
+ * only stage in the graph that corrects shading and is upstream of those same
+ * statistics.
  */
 enum class ISPFEBlocks : uint16_t {
 	WhiteBalance,
+	LensShading,
 };
 
 namespace details {
@@ -102,6 +105,13 @@ struct ispfe_block_type<ISPFEBlocks::WhiteBalance> {
 	using type = struct exynos_ispfe_params_white_balance;
 	static constexpr exynos_ispfe_params_block_type blockType =
 		exynos_ispfe_params_block_type::EXYNOS_ISPFE_PARAM_BLOCK_WHITE_BALANCE;
+};
+
+template<>
+struct ispfe_block_type<ISPFEBlocks::LensShading> {
+	using type = struct exynos_ispfe_params_lens_shading;
+	static constexpr exynos_ispfe_params_block_type blockType =
+		exynos_ispfe_params_block_type::EXYNOS_ISPFE_PARAM_BLOCK_LENS_SHADING;
 };
 
 struct ispfe_param_traits {
