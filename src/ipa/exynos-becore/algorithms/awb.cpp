@@ -349,23 +349,47 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		return;
 
 	/*
+	 * Grey world says what would make *this frame's average* neutral, which
+	 * is a measurement of the scene and not of the light: content that is
+	 * not itself neutral drags it, and the further from neutral the
+	 * content, the further it goes.  Inverting that average directly is
+	 * what leaves a warm room looking green.
+	 *
+	 * So the estimate is projected onto the locus this module was
+	 * calibrated against before it is believed.  What comes back is the
+	 * nearest illuminant the light can actually be, and the gains taken are
+	 * the vendor's own for that illuminant rather than the reciprocal of an
+	 * average.  It is the same move libipa's AwbBayes makes with its
+	 * ctR_/ctB_ curves, without the search or the priors.
+	 *
+	 * It does not make grey world unbiased -- a scene that averages green
+	 * still projects to a cooler illuminant than the real one -- but it
+	 * bounds the error to a point on the locus instead of anywhere in the
+	 * chromaticity plane.
+	 */
+	double cct = project(sums[0] / green, sums[3] / green);
+	const WhiteBalanceGains wanted = gainsFor(cct);
+
+	/*
 	 * Damped, because the illuminant estimate itself is noisy frame to
 	 * frame and a picture whose colour twitches is worse than one that lags.
 	 */
 	WhiteBalanceGains &gains = context.activeState.awb.automatic.gains;
-	auto toward = [this](uint32_t gain, double wanted) {
-		return clampQ12(gain + (wanted * EXYNOS_ISPFE_WB_GAIN_ONE - gain) *
-				       damping_);
+	auto toward = [this](uint32_t gain, uint32_t target) {
+		return clampQ12(gain + (double(target) - gain) * damping_);
 	};
 
 	gains[EXYNOS_ISPFE_WB_RED] =
-		toward(gains[EXYNOS_ISPFE_WB_RED], green / sums[0]);
+		toward(gains[EXYNOS_ISPFE_WB_RED], wanted[EXYNOS_ISPFE_WB_RED]);
 	gains[EXYNOS_ISPFE_WB_BLUE] =
-		toward(gains[EXYNOS_ISPFE_WB_BLUE], green / sums[3]);
+		toward(gains[EXYNOS_ISPFE_WB_BLUE], wanted[EXYNOS_ISPFE_WB_BLUE]);
 
 	/*
-	 * The temperature comes from the *damped* gains rather than from the
-	 * grid, so it lags with the colour instead of twitching ahead of it.
+	 * Still read back from the *damped* gains rather than taken from the
+	 * projection above, so that the temperature reported is the one the
+	 * frame was actually corrected with.  The two agree once the loop has
+	 * settled; while it is moving, the applied colour is what a consumer
+	 * can see, and the colour matrix and the colour LUT key on this.
 	 */
 	context.activeState.awb.automatic.colourTemperature = temperatureOf(gains);
 
