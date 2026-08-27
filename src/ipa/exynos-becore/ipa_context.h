@@ -82,6 +82,15 @@ struct IPASessionConfiguration {
  * too; what a *particular* frame was given is in its frame context instead.
  */
 struct IPAActiveState {
+	/*
+	 * `exposure` and `gainCode` are what the sensor is to be driven to,
+	 * whoever decided them -- the loop when an axis is automatic, a request
+	 * when it is not -- because the sensor is written from one place and
+	 * has no interest in which.  The two axes are separate because
+	 * libcamera's contract makes them separate: `ExposureTimeMode` and
+	 * `AnalogueGainMode` are independent, and `AeEnable` is the shorthand
+	 * that sets both.
+	 */
 	struct {
 		int32_t exposure;
 		int32_t gainCode;
@@ -91,6 +100,8 @@ struct IPAActiveState {
 		int32_t exposureMode;
 		int32_t flickerMode;
 		utils::Duration flickerPeriod;
+		bool autoExposure;
+		bool autoGain;
 	} agc;
 
 	/*
@@ -135,6 +146,8 @@ struct IPAFrameContext : public FrameContext {
 		int32_t exposureMode;
 		int32_t flickerMode;
 		utils::Duration flickerPeriod;
+		bool autoExposure;
+		bool autoGain;
 	} agc;
 
 	struct {

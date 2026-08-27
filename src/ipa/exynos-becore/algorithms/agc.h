@@ -42,6 +42,9 @@ public:
 		     IPAFrameContext &frameContext,
 		     const exynos_ispfe_stats_buffer *stats,
 		     ControlList &metadata) override;
+	void collectMetadata(IPAContext &context,
+			     const IPAFrameContext &frameContext,
+			     ControlList &metadata) override;
 
 private:
 	double estimateLuminance(const double gain) const override;
