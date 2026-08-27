@@ -32,6 +32,9 @@ public:
 
 	int init(IPAContext &context, const ValueNode &tuningData) override;
 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+	void queueRequest(IPAContext &context, const uint32_t frame,
+			  IPAFrameContext &frameContext,
+			  const ControlList &controls) override;
 	void prepare(IPAContext &context, const uint32_t frame,
 		     IPAFrameContext &frameContext,
 		     ExynosBECoreParams *params) override;
@@ -45,6 +48,8 @@ public:
 
 private:
 	double project(double rg, double bg) const;
+	double temperatureOf(const WhiteBalanceGains &gains) const;
+	WhiteBalanceGains gainsFor(double cct) const;
 
 	std::vector<Illuminant> locus_;
 	double damping_ = 0.5;

@@ -93,9 +93,20 @@ struct IPAActiveState {
 		utils::Duration flickerPeriod;
 	} agc;
 
+	/*
+	 * What the loop has estimated and what an application has asked for,
+	 * kept apart rather than in one place.  The estimate keeps converging
+	 * while a manual white balance is in force -- the grid is metered
+	 * before the gains, so nothing the gains do changes what it sees -- and
+	 * switching back to automatic then resumes from where the scene
+	 * actually is instead of from whatever was set by hand.
+	 */
 	struct {
-		WhiteBalanceGains gains;
-		double colourTemperature;
+		struct {
+			WhiteBalanceGains gains;
+			double colourTemperature;
+		} automatic, manual;
+		bool autoEnabled;
 	} awb;
 
 	struct {
@@ -129,6 +140,7 @@ struct IPAFrameContext : public FrameContext {
 	struct {
 		WhiteBalanceGains gains;
 		double colourTemperature;
+		bool autoEnabled;
 	} awb;
 
 	struct {
