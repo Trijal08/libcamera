@@ -64,9 +64,8 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 	fullScale_ = tuningData["gridFullScale"].get<double>(fullScale_);
 
 	/*
-	 * A bring-up knob, kept because the grid's full scale is a reading
-	 * rather than a fact -- see estimateLuminance() -- and sweeping it is
-	 * how that was established.
+	 * A bring-up knob, kept because sweeping the scale is what showed the
+	 * first value of it was low -- see estimateLuminance().
 	 */
 	if (const char *env = getenv("EXYNOS_BECORE_AGC_MAX"))
 		fullScale_ = atof(env);
@@ -321,14 +320,22 @@ bool Agc::meter(const exynos_ispfe_stats_ae &ae)
  * fraction of full scale. AgcMeanLuminance asks this repeatedly while it
  * searches, so it has to be cheap and it has to saturate.
  *
- * **The saturation point is a reading rather than a fact.** `gridFullScale` is
- * a normalisation: 9.5% of a normally exposed frame's samples sit above it, so
- * it is not where the data clips. Only its product with the luminance target,
- * about 5,570 grid units, has ever been judged on a picture. Saturating here at
- * a number that is too low makes this over-predict how much a highlight will
- * clip and so under-expose; the histogram would be the place to measure the
- * real one, and it does not carry the scale to do it -- `luma_offset` is zero
- * and `luma_norm` is the coefficients' Q-format rather than a scale.
+ * **The saturation point is measured now.** `gridFullScale` is where this
+ * grid's domain ends: a region whose 1024 samples of a colour all sit at the
+ * ten-bit sensor's own 1023 reports exactly it. The first value of it was half
+ * that, inferred from an exposure sweep -- which bounds a full scale from
+ * below and never reaches it.
+ *
+ * Saturating below the real point **over**-exposes, which is the opposite of
+ * what it looks like it should do. AgcMeanLuminance searches for the gain at
+ * which this returns the target, and holding the product of scale and target
+ * fixed leaves that equation's right-hand side unchanged; only the clamp on
+ * the left moves. Clamping sooner makes the left side smaller at any gain, so
+ * the search answers with more gain, and the regions that are not clamped
+ * carry the mean up on their own. The error is not bounded by the factor the
+ * scale is wrong by: a small bright region against a dark surround can settle
+ * a long way out, and where every region clamps there is no solution at all
+ * and the loop runs to its ceiling.
  */
 double Agc::estimateLuminance(const double gain) const
 {

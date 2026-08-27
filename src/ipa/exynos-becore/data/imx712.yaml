@@ -11,13 +11,25 @@ algorithms:
   # Auto exposure: mean relative luminance over the front end's exposure grid,
   # and a damped proportional step towards a target.
   #
-  # **Both numbers here are readings rather than facts.**  The grid is metered
-  # after the white balance gains and the shading, so a region mean is not a
-  # sample value: an exposure sweep on a fixed scene gives 3272 units at 800
-  # lines, 5561 at 1600 and 8509 at the sensor's maximum of 3198, which is
-  # linear until it starts compressing and puts full scale somewhere above
-  # 8509.  Fourteen bits fits, and it makes a correctly exposed scene land at
-  # 0.34, which is where an AGC target belongs.
+  # **The full scale is measured, and the target is set against it.**  The
+  # grid is metered after the white balance gains and the shading, so a region
+  # mean is not a sample value -- but a region where all 1024 samples of a
+  # colour sit at the ten-bit sensor's own 1023 reports exactly **32727**, and
+  # an affine fit of the grid against a raw frame of the same scene predicts
+  # 32689 for that same sample.  The earlier 16383 came from an exposure sweep,
+  # which bounds a full scale from below and never reaches it, and was low by a
+  # factor of two.
+  #
+  # Only the *product* of the two numbers was ever judged on a picture -- about
+  # 5,570 grid units, the weighted mean a correctly exposed frame lands at --
+  # so the target moves with the scale and the exposure does not move at all.
+  # What does move is everything the scale is a scale *of*: the loop stops
+  # modelling about a ninth of an ordinary frame as clipped, its "a relative
+  # luminance above one is not a measurement" guard becomes the real bound
+  # rather than half of it, and the fourth term of the scene brightness value
+  # that indexes both colour tables -- `log2(luma / 0.18)` -- stops carrying a
+  # 0.92-stop bias, because a converged loop now sits at 17.0% of full scale
+  # instead of at an apparent 34%.
   #
   # `AeExposureMode` is the split: given a total exposure, how much of it is
   # time and how much is gain.  **One number decides a mode** -- the exposure
@@ -47,9 +59,9 @@ algorithms:
   # driver's* default gain code, 777 of 960, and the old loop moved exposure
   # first and gain only against a limit, so it never had cause to move it.
   - Agc:
-      relativeLuminanceTarget: 0.34
+      relativeLuminanceTarget: 0.1702
       damping: 0.35
-      gridFullScale: 16383
+      gridFullScale: 32727
       AeExposureMode:
         ExposureNormal:
           exposureTime: [ 16667, 33333 ]

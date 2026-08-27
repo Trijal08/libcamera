@@ -29,12 +29,17 @@ namespace ipa::exynos_becore {
  * **The fourth term is the weakest of the four.** The vendor takes its luma
  * from the white balance grid, which is metered before the gains, and
  * normalises it by a bit depth it is told. This takes it from the exposure
- * grid, which is metered *after* the gains and the shading, and normalises it
- * by a full scale that is itself inferred. Both errors are a scale factor on
- * one term of a sum of logarithms, so both are a constant offset in stops.
- * Measured: the value holds to 0.16 stops across a 2x change of exposure
- * target and drifts 0.71 when the target pushes the grid towards clipping,
- * against table cells that are stops wide.
+ * grid, which is metered *after* the gains and the shading. Either way the
+ * difference is a scale factor on one term of a sum of logarithms, so it is a
+ * constant offset in stops. Measured: the value holds to 0.16 stops across a
+ * 2x change of exposure target and drifts 0.71 when the target pushes the grid
+ * towards clipping, against table cells that are stops wide.
+ *
+ * The scale it divides by is a measurement rather than an inference now, and
+ * that took 0.92 stops off this term: a converged loop sits at 17.0% of the
+ * grid's full scale, so `log2(luma / 0.18)` is about zero where it used to be
+ * about one. Which is what the term is for -- it is meant to say how far the
+ * frame is from a mid-grey, not to add a stop to every frame.
  *
  * The two tables want it in different units and neither conversion belongs
  * here. The colour matrices are indexed by `(bv + 32) * 32`, which lifts the
