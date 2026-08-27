@@ -3318,6 +3318,47 @@ algorithms:
           16384
         ]
 
+  # The demosaic's tuning, as a table over analog gain.
+  #
+  # From
+  # research/data/camera-apex-config/camera/tegu_rear_leshenuw_wide.binarypb,
+  # the vendor's own tuning for this camera.
+  #
+  # **This block is not one whose default is a bypass**, and that is
+  # why it matters more than its size suggests.  `BYR_DMSC` is what
+  # makes RGB out of the mosaic; bypassing it leaves the Bayer pattern
+  # itself and a grayscale picture, so the driver's neutral is the
+  # block *running* with every weight, gain and threshold at zero --
+  # a plain interpolation, which is a real picture and a measurably
+  # softer one.  Sending this restores the directional weights, the
+  # high-pass and the edge desaturation the vendor tunes, which is
+  # detail a plain interpolation cannot recover.
+  #
+  # Values are the block's own integers at the fixed point each field
+  # is specified at, already carrying the vendor's `round(f * scale)`.
+  # `enables` is stated once because neither switch is a thing to
+  # interpolate; `tools/camera-dmsc-encode.py --check` is what says
+  # they do not move along the tree.
+  - Dmsc:
+      enables:
+        enable:           1
+        enable_low_power: 0
+      nodes:
+        - gain: [ 1, 1.01 ]
+          values: [    31,   127,    16,   127,    38,    16,    31,    20,  1792,  1792,  1792,  1792,     4,    31,     4,     0,   255,   255,    32,  1023,  1023,  1023,  1023,   256,   410,  1024 ]
+        - gain: [ 2, 2.01 ]
+          values: [    31,   127,    16,   127,    51,    16,    31,    20,  1792,  1792,  1792,  1792,     4,    31,     4,   255,    51,   255,    32,  1023,  1023,  1023,  1023,   256,   410,  1024 ]
+        - gain: [ 4, 4.01 ]
+          values: [    31,   127,    16,   127,    51,    16,    31,    20,  1792,  1792,  1792,  1792,     4,    31,     4,   255,    51,   255,    32,  1023,  1023,  1023,  1023,   256,   410,  1024 ]
+        - gain: [ 8, 8.01 ]
+          values: [    31,   127,    16,   127,    51,    16,    31,    20,  1792,  1792,  1792,  1792,     4,    31,     4,   255,    51,   255,    32,  1023,  1023,  1023,  1023,   256,   410,  1024 ]
+        - gain: [ 16, 16.01 ]
+          values: [    31,    95,    16,   127,    51,    16,    31,    20,  1792,  1792,  1792,  1792,     4,    26,     4,   255,    51,   255,    32,  1023,  1023,  1023,  1023,   256,   410,  1024 ]
+        - gain: [ 32, 32.01 ]
+          values: [    31,    95,    16,   127,    51,    16,    31,    20,  1792,  1792,  1792,  1792,     4,    31,     4,   255,    51,   255,    32,  1023,  1023,  1023,  1023,   256,   410,  1024 ]
+        - gain: [ 64, 64.01 ]
+          values: [    31,    64,    16,   127,    51,    16,    20,    20,  1792,  1792,  1792,  1792,     4,    31,     4,   255,    51,   255,    16,  1023,  1023,  1023,  1023,   256,   410,  1024 ]
+
   # The sharpener's tuning, as a table over analog gain.
   #
   # From
