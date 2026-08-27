@@ -50,6 +50,7 @@
 #include <libcamera/formats.h>
 #include <libcamera/framebuffer.h>
 #include <libcamera/geometry.h>
+#include <libcamera/property_ids.h>
 #include <libcamera/request.h>
 #include <libcamera/stream.h>
 
@@ -81,6 +82,30 @@ constexpr const char *kInputName = "exynos-becore input";
 constexpr const char *kOutputName = "exynos-becore MCSC NV21 capture";
 constexpr const char *kParamsName = "exynos-becore parameters";
 constexpr const char *kFrontParamsName = "exynos-ispfe parameters";
+
+/*
+ * The half of a tuning file's name that says which camera, for a phone whose
+ * sensors do not all have distinct models. Null when the sensor publishes no
+ * location, which is what a device tree without an `orientation` property
+ * gives.
+ */
+const char *locationName(const ControlList &props)
+{
+	const auto &location = props.get(properties::Location);
+	if (!location)
+		return nullptr;
+
+	switch (*location) {
+	case properties::CameraLocationFront:
+		return "front";
+	case properties::CameraLocationBack:
+		return "back";
+	case properties::CameraLocationExternal:
+		return "external";
+	default:
+		return nullptr;
+	}
+}
 
 } /* namespace */
 
@@ -366,13 +391,32 @@ int ExynosBECoreCameraData::loadIPA()
 	 * rather than in the kernel, which is ADR 0009's boundary: the driver
 	 * describes the hardware and defaults every block to an identity or a
 	 * bypass, so everything that makes a frame look like a photograph
-	 * comes from here. A sensor with no file of its own falls back to one
-	 * that carries nothing, so an uncalibrated camera renders through the
-	 * driver's identity rather than through another camera's values.
+	 * comes from here.
+	 *
+	 * The model alone does not name a camera on this phone: two of its
+	 * three are the same part and both answer "imx712". What separates
+	 * them is where they point, which the sensor already publishes as
+	 * properties::Location -- so the lookup goes most specific first, this
+	 * camera before its sensor model in general before nothing at all. A
+	 * module that has been calibrated gets its own values; one that has
+	 * not gets its model's, which is the same silicon behind a different
+	 * lens; and a sensor nobody has characterised renders through the
+	 * driver's identity rather than through an unrelated camera's values.
 	 */
-	std::string tuningFile =
-		ipa_->configurationFile(sensor_->model() + ".yaml",
-					"uncalibrated.yaml");
+	const std::string model = sensor_->model();
+	const char *location = locationName(sensor_->properties());
+
+	std::string tuningFile;
+	if (location)
+		tuningFile = ipa_->configurationFile(model + "_" + location + ".yaml",
+						    model + ".yaml");
+	else
+		tuningFile = ipa_->configurationFile(model + ".yaml",
+						    "uncalibrated.yaml");
+
+	/* Neither of the first two existed. */
+	if (tuningFile.empty())
+		tuningFile = ipa_->configurationFile("uncalibrated.yaml", "");
 
 	IPACameraSensorInfo sensorInfo{};
 	int ret = sensor_->sensorInfo(&sensorInfo);
