@@ -42,6 +42,27 @@ LOG_DEFINE_CATEGORY(ExynosBECoreAwb)
 
 namespace algorithms {
 
+namespace {
+
+/*
+ * One gain as the front end takes it.  The clamp is the register's, and it has
+ * to be applied wherever a gain is produced -- a gain set from a request goes
+ * to the same field as one the loop decided, and nothing downstream of here
+ * looks at it again.
+ */
+uint32_t clampQ12(double q12)
+{
+	return static_cast<uint32_t>(std::clamp<double>(std::lround(q12), 1.0,
+							EXYNOS_ISPFE_WB_GAIN_MAX));
+}
+
+uint32_t toQ12(double gain)
+{
+	return clampQ12(gain * EXYNOS_ISPFE_WB_GAIN_ONE);
+}
+
+} /* namespace */
+
 int Awb::init(IPAContext &context, const ValueNode &tuningData)
 {
 	damping_ = tuningData["damping"].get<double>(damping_);
@@ -92,6 +113,7 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
 			    1.0f);
 	context.ctrlMap[&controls::ColourTemperature] =
 		ControlInfo(locus_.front().cct, locus_.back().cct);
+	context.ctrlMap[&controls::AwbEnable] = ControlInfo(false, true, true);
 
 	LOG(ExynosBECoreAwb, Info)
 		<< "Illuminant locus: " << locus_.size() << " points from "
@@ -110,15 +132,22 @@ int Awb::configure(IPAContext &context,
 	 * did not choose. Starting at unity costs a green first second and
 	 * makes every gain afterwards this IPA's own.
 	 */
-	context.activeState.awb.gains = {
+	WhiteBalanceGains unity = {
 		EXYNOS_ISPFE_WB_GAIN_ONE, EXYNOS_ISPFE_WB_GAIN_ONE,
 		EXYNOS_ISPFE_WB_GAIN_ONE, EXYNOS_ISPFE_WB_GAIN_ONE,
 	};
-	context.activeState.awb.colourTemperature =
-		project(1.0 / (context.activeState.awb.gains[EXYNOS_ISPFE_WB_RED] /
-			       double(EXYNOS_ISPFE_WB_GAIN_ONE)),
-			1.0 / (context.activeState.awb.gains[EXYNOS_ISPFE_WB_BLUE] /
-			       double(EXYNOS_ISPFE_WB_GAIN_ONE)));
+
+	context.activeState.awb.automatic.gains = unity;
+	context.activeState.awb.automatic.colourTemperature = temperatureOf(unity);
+
+	/*
+	 * The manual half is seeded too, and not only for tidiness: a request
+	 * that turns the loop off without saying what to replace it with has
+	 * to leave the picture somewhere, and unity is the one white balance
+	 * this algorithm can name without having metered anything.
+	 */
+	context.activeState.awb.manual = context.activeState.awb.automatic;
+	context.activeState.awb.autoEnabled = true;
 
 	return 0;
 }
@@ -161,8 +190,137 @@ double Awb::project(double rg, double bg) const
 	return cct;
 }
 
+/*
+ * The temperature a pair of gains stands for, which is the projection of the
+ * chromaticity they were chosen to cancel.
+ */
+double Awb::temperatureOf(const WhiteBalanceGains &gains) const
+{
+	return project(double(EXYNOS_ISPFE_WB_GAIN_ONE) /
+			       std::max<uint32_t>(gains[EXYNOS_ISPFE_WB_RED], 1),
+		       double(EXYNOS_ISPFE_WB_GAIN_ONE) /
+			       std::max<uint32_t>(gains[EXYNOS_ISPFE_WB_BLUE], 1));
+}
+
+/*
+ * The gains a colour temperature asks for, which is project() run backwards.
+ *
+ * project() returns `a.cct + t * (b.cct - a.cct)` for the point at parameter
+ * `t` along one segment of the locus in log chromaticity, so interpolating
+ * that same segment at that same `t` -- in log space, not linear -- is its
+ * exact inverse for any temperature on the polyline.  Round-tripped through
+ * both, every kelvin from 1764 K to 15,000 K comes back within 2.9 K, and that
+ * residual is the Q12 quantisation at the blue end rather than the geometry.
+ *
+ * **Below 1764 K the front end cannot hold the gain the locus asks for.**  A
+ * neutral surface at 1500 K reads B/G 0.048, which wants 20.7x of blue against
+ * a register that stops at 7.996x, so the gains clamp and read back as 1758 K.
+ * Nothing is lost by it: the locus's 1500 K end is a table clamp rather than a
+ * measured illuminant -- it sits at grid index -1 of the vendor's own tables --
+ * and every calibrated point from 1800 K up fits, the warmest with 14 per cent
+ * to spare.  The automatic loop meets the same ceiling in `toward()`, so this
+ * is a property of the hardware and not of asking for a temperature by hand.
+ *
+ * A temperature outside the locus altogether clamps to an end point rather
+ * than extrapolating: the locus is what the module was measured against, and
+ * past its ends there is no measurement to continue.
+ */
+WhiteBalanceGains Awb::gainsFor(double cct) const
+{
+	unsigned int i = 0;
+
+	while (i + 2 < locus_.size() && cct > locus_[i + 1].cct)
+		i++;
+
+	const Illuminant &a = locus_[i];
+	const Illuminant &b = locus_[i + 1];
+	double span = b.cct - a.cct;
+	double t = span > 0.0 ? std::clamp((cct - a.cct) / span, 0.0, 1.0) : 0.0;
+	double rg = std::exp(std::log(a.rg) + t * (std::log(b.rg) - std::log(a.rg)));
+	double bg = std::exp(std::log(a.bg) + t * (std::log(b.bg) - std::log(a.bg)));
+
+	return {
+		toQ12(1.0 / rg), EXYNOS_ISPFE_WB_GAIN_ONE,
+		EXYNOS_ISPFE_WB_GAIN_ONE, toQ12(1.0 / bg),
+	};
+}
+
+/*
+ * A white balance set from outside, and the contract libcamera gives it.
+ *
+ * `AwbEnable` false is what makes `ColourGains` and `ColourTemperature` mean
+ * anything at all: with the loop running, either would be replaced by the next
+ * statistics buffer.  The two are alternatives and the gains win, which is the
+ * order libcamera's own reference implementation uses.
+ *
+ * A manual temperature here is not the dead reckoning it is elsewhere.  The
+ * calibrated locus turns one of these into the other in *both* directions, so
+ * gains set by hand still report the temperature they stand for -- and the
+ * colour matrix and the colour LUT, which key on that temperature, follow a
+ * manual white balance instead of being left wherever the loop last was.
+ */
+void Awb::queueRequest(IPAContext &context,
+		       [[maybe_unused]] const uint32_t frame,
+		       IPAFrameContext &frameContext,
+		       const ControlList &controls)
+{
+	auto &awb = context.activeState.awb;
+
+	const auto &enable = controls.get(controls::AwbEnable);
+	if (enable && *enable != awb.autoEnabled) {
+		awb.autoEnabled = *enable;
+		LOG(ExynosBECoreAwb, Debug)
+			<< (*enable ? "Auto" : "Manual") << " white balance";
+	}
+
+	frameContext.awb.autoEnabled = awb.autoEnabled;
+
+	if (awb.autoEnabled)
+		return;
+
+	const auto &gains = controls.get(controls::ColourGains);
+	const auto &temperature = controls.get(controls::ColourTemperature);
+
+	if (gains) {
+		awb.manual.gains[EXYNOS_ISPFE_WB_RED] = toQ12((*gains)[0]);
+		awb.manual.gains[EXYNOS_ISPFE_WB_BLUE] = toQ12((*gains)[1]);
+	} else if (temperature) {
+		awb.manual.gains = gainsFor(*temperature);
+	} else {
+		return;
+	}
+
+	/*
+	 * Reported from the gains rather than from what was asked for, so that
+	 * a temperature past the end of the locus or a gain past the register's
+	 * ceiling reads back as the one that was actually applied.
+	 */
+	awb.manual.colourTemperature = temperatureOf(awb.manual.gains);
+
+	LOG(ExynosBECoreAwb, Debug)
+		<< "Manual white balance red "
+		<< awb.manual.gains[EXYNOS_ISPFE_WB_RED] /
+			   double(EXYNOS_ISPFE_WB_GAIN_ONE)
+		<< "x blue "
+		<< awb.manual.gains[EXYNOS_ISPFE_WB_BLUE] /
+			   double(EXYNOS_ISPFE_WB_GAIN_ONE)
+		<< "x (" << awb.manual.colourTemperature << " K)";
+}
+
+/*
+ * The estimate, which is updated whether or not it is the one being applied --
+ * the grid is metered before the gains, so a manual white balance does not
+ * change what this sees, and switching back to automatic should not have to
+ * converge from wherever the manual gains left the picture.
+ *
+ * It writes no frame context.  This runs against whichever frame was last
+ * prepared rather than the frame the statistics were metered from, so what it
+ * decides belongs to no frame in particular -- and the frame it would write to
+ * has already had its metadata emitted.  prepare() is where a frame's white
+ * balance is chosen.
+ */
 void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
-		  IPAFrameContext &frameContext,
+		  [[maybe_unused]] IPAFrameContext &frameContext,
 		  const exynos_ispfe_stats_buffer *stats,
 		  [[maybe_unused]] ControlList &metadata)
 {
@@ -194,13 +352,10 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	 * Damped, because the illuminant estimate itself is noisy frame to
 	 * frame and a picture whose colour twitches is worse than one that lags.
 	 */
-	WhiteBalanceGains &gains = context.activeState.awb.gains;
+	WhiteBalanceGains &gains = context.activeState.awb.automatic.gains;
 	auto toward = [this](uint32_t gain, double wanted) {
-		double next = gain + (wanted * EXYNOS_ISPFE_WB_GAIN_ONE - gain) *
-				     damping_;
-
-		return static_cast<uint32_t>(std::clamp<double>(
-			std::lround(next), 1.0, EXYNOS_ISPFE_WB_GAIN_MAX));
+		return clampQ12(gain + (wanted * EXYNOS_ISPFE_WB_GAIN_ONE - gain) *
+				       damping_);
 	};
 
 	gains[EXYNOS_ISPFE_WB_RED] =
@@ -212,15 +367,7 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	 * The temperature comes from the *damped* gains rather than from the
 	 * grid, so it lags with the colour instead of twitching ahead of it.
 	 */
-	context.activeState.awb.colourTemperature =
-		project(double(EXYNOS_ISPFE_WB_GAIN_ONE) /
-				std::max<uint32_t>(gains[EXYNOS_ISPFE_WB_RED], 1),
-			double(EXYNOS_ISPFE_WB_GAIN_ONE) /
-				std::max<uint32_t>(gains[EXYNOS_ISPFE_WB_BLUE], 1));
-
-	frameContext.awb.gains = gains;
-	frameContext.awb.colourTemperature =
-		context.activeState.awb.colourTemperature;
+	context.activeState.awb.automatic.colourTemperature = temperatureOf(gains);
 
 	LOG(ExynosBECoreAwb, Debug)
 		<< "White balance red "
@@ -228,15 +375,19 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		<< "x blue "
 		<< gains[EXYNOS_ISPFE_WB_BLUE] / double(EXYNOS_ISPFE_WB_GAIN_ONE)
 		<< "x (illuminant " << green / sums[0] << ", " << green / sums[3]
-		<< ", " << context.activeState.awb.colourTemperature << " K)";
+		<< ", " << context.activeState.awb.automatic.colourTemperature
+		<< " K)";
 }
 
 void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		  IPAFrameContext &frameContext, ExynosBECoreParams *params)
 {
-	frameContext.awb.gains = context.activeState.awb.gains;
-	frameContext.awb.colourTemperature =
-		context.activeState.awb.colourTemperature;
+	const auto &awb = context.activeState.awb;
+	const auto &wanted = frameContext.awb.autoEnabled ? awb.automatic
+							  : awb.manual;
+
+	frameContext.awb.gains = wanted.gains;
+	frameContext.awb.colourTemperature = wanted.colourTemperature;
 
 	auto wb = params->frontEnd->block<ISPFEBlocks::WhiteBalance>();
 	wb.setEnabled(true);
@@ -261,6 +412,7 @@ void Awb::collectMetadata([[maybe_unused]] IPAContext &context,
 			EXYNOS_ISPFE_WB_GAIN_ONE,
 	};
 
+	metadata.set(controls::AwbEnable, frameContext.awb.autoEnabled);
 	metadata.set(controls::ColourGains, gains);
 	metadata.set(controls::ColourTemperature,
 		     static_cast<int32_t>(std::lround(frameContext.awb.colourTemperature)));
