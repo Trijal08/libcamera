@@ -55,8 +55,13 @@ private:
 	 * units, and the weight of each. estimateLuminance() is the only reader
 	 * and it is asked repeatedly with different gains, so both are held
 	 * rather than recomputed.
+	 *
+	 * `metered_` says which of them is a measurement at all. A region the
+	 * hardware counted no sample in has no luma, and averaging it in as
+	 * zero is averaging in a black region that was never seen.
 	 */
 	std::vector<double> means_;
+	std::vector<bool> metered_;
 	mutable std::vector<double> weights_;
 	mutable unsigned int weightRows_ = 0;
 	mutable unsigned int weightColumns_ = 0;
