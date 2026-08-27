@@ -650,6 +650,38 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	context.activeState.agc.luma = luma;
 	frameContext.agc.luma = luma;
 
+	/*
+	 * What the sensor was doing for this frame, which is the only place it
+	 * can be said: the pipeline handler has the frame's exposure and gain
+	 * codes but not the sensor's gain law, and this has both -- the codes
+	 * arrive with the statistics, for the frame they were metered from.
+	 *
+	 * Reported here rather than in collectMetadata() for the same reason.
+	 * That runs when the parameters for a frame are composed, before the
+	 * frame exists, so it can only say what was *asked* for.
+	 */
+	const IPASessionConfiguration &sensorConfig = context.configuration;
+
+	metadata.set(controls::ExposureTime,
+		     static_cast<int32_t>(frameContext.sensor.exposure *
+					  sensorConfig.sensor.lineDuration.get<std::micro>()));
+	metadata.set(controls::AnalogueGain,
+		     static_cast<float>(context.camHelper->gain(frameContext.sensor.gainCode)));
+
+	/*
+	 * The sensor's own pedestal, in the units DNG wants: four channels of
+	 * the raw domain.  It does not vary by frame or by gain -- measured
+	 * flat across the whole 0..960 range -- so it is a property of the
+	 * sensor rather than of this frame, and it is stated wherever the
+	 * frame's other sensor facts are.
+	 */
+	const auto blackLevel = context.camHelper->blackLevel();
+	if (blackLevel) {
+		int32_t level = *blackLevel;
+		metadata.set(controls::SensorBlackLevels,
+			     Span<const int32_t, 4>({ level, level, level, level }));
+	}
+
 	if (!enabled_)
 		return;
 

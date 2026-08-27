@@ -427,8 +427,7 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 	paramsComputed.emit(request, backEnd.bytesused(), frontEnd.bytesused());
 }
 
-void IPAExynosBECore::processStats([[maybe_unused]] uint32_t request,
-				   uint32_t bufferId,
+void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 				   const ControlList &sensorControls)
 {
 	auto it = buffers_.find(bufferId);
@@ -457,12 +456,13 @@ void IPAExynosBECore::processStats([[maybe_unused]] uint32_t request,
 	if (!haveFrame_)
 		return;
 
-	IPAFrameContext &frameContext = context_.frameContexts.get(frame_);
+	IPAFrameContext &frameContext = context_.frameContexts.get(request);
 
 	/*
-	 * What the frame these statistics describe was actually taken at. The
-	 * handler read it from its DelayedControls at the last frame start,
-	 * because this interface cannot say which frame the buffer belongs to.
+	 * What the frame these statistics describe was actually taken at, exact
+	 * and for that frame: the handler reads its DelayedControls with the
+	 * frame number the statistics buffer carries, and resolves which
+	 * request that frame became before calling this.
 	 */
 	if (sensorControls.contains(V4L2_CID_EXPOSURE))
 		frameContext.sensor.exposure =
@@ -476,8 +476,22 @@ void IPAExynosBECore::processStats([[maybe_unused]] uint32_t request,
 	for (const auto &a : algorithms()) {
 		Algorithm *algo = static_cast<Algorithm *>(a.get());
 
-		algo->process(context_, frame_, frameContext, stats, metadata);
+		algo->process(context_, request, frameContext, stats, metadata);
 	}
+
+	/*
+	 * Emitted here as well as from fillParams(), and this is the half that
+	 * can only be said here: what the sensor was *actually* doing for this
+	 * frame is not known until its statistics arrive with that frame's own
+	 * controls beside them.  fillParams() keeps the other half, which is
+	 * what this IPA decided to apply and is known before the frame exists.
+	 *
+	 * Both merge into the same request, and this one is always second --
+	 * a frame's statistics arrive before the processed buffer that
+	 * completes it, measured on every frame of a capture.  A frame whose
+	 * statistics never arrive keeps the first half and loses nothing else.
+	 */
+	metadataReady.emit(request, metadata);
 
 	setControls();
 }
