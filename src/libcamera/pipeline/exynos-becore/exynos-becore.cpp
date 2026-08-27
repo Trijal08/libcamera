@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -142,12 +143,6 @@ public:
 	ControlInfoMap ipaControls_;
 	void updateControls();
 
-	/*
-	 * The sensor's own line timing, kept so that this file can report a
-	 * frame's exposure in microseconds rather than as the line count it
-	 * arrives as.
-	 */
-	utils::Duration lineDuration_;
 	Stream stream_;
 	Stream rawStream_;
 	bool rawActive_ = false;
@@ -173,6 +168,26 @@ public:
 	};
 	std::map<unsigned int, FrameInfo> frames_;
 	unsigned int frame_ = 0;
+
+	/*
+	 * Which request a statistics buffer belongs to.
+	 *
+	 * Both nodes number a frame the same way, but libcamera does not hand
+	 * that number over: V4L2VideoDevice subtracts the first sequence it
+	 * sees on each node, and the two anchor differently -- the statistics
+	 * node's first buffers carry no frame and anchor it at zero, while the
+	 * processed node's first buffer is the third frame of the stream.  So
+	 * the two are a fixed distance apart and neither is the request.
+	 *
+	 * The distance is measured rather than assumed, from the one thing the
+	 * two buffers share exactly: the frame's end timestamp, which both now
+	 * carry from the front end.  Every processed buffer re-measures it, so
+	 * a dropped frame costs one frame of attribution rather than corrupting
+	 * it from there on.
+	 */
+	std::map<uint64_t, unsigned int> statsFrameByTimestamp_;
+	std::optional<int> statsFrameOffset_;
+	static constexpr unsigned int kStatsTimestampsTracked = 8;
 
 private:
 	Size outputSize_;
@@ -470,18 +485,34 @@ void ExynosBECoreCameraData::statsBufferReady(FrameBuffer *buffer)
 	if (buffer->metadata().status == FrameMetadata::FrameCancelled)
 		return;
 
+	unsigned int sequence = buffer->metadata().sequence;
+
 	/*
-	 * The buffer's sequence is the frame it was metered from, so the
-	 * controls handed over are that frame's own rather than whatever was in
-	 * force at the most recent frame start -- which was up to two frames
-	 * out, and out by the most exactly while an exposure loop was moving.
-	 *
-	 * DelayedControls is indexed by the same numbering, because it is
-	 * driven by the front end's frame starts; that is the whole reason this
-	 * works with no bookkeeping in between.
+	 * The controls handed over are this frame's own, because the buffer's
+	 * sequence is the frame it was metered from and DelayedControls is
+	 * indexed by the same numbering -- it is driven by the front end's
+	 * frame starts.  That is exact with no bookkeeping in between, and it
+	 * is what the loop steps from.
 	 */
-	ipa_->processStats(buffer->metadata().sequence, buffer->cookie(),
-			   delayedCtrls_->get(buffer->metadata().sequence));
+	ControlList sensorControls = delayedCtrls_->get(sequence);
+
+	/*
+	 * Attributing it to a *request* is the other half, and needs the
+	 * distance between this node's numbering and the processed node's --
+	 * see statsFrameByTimestamp_.  Until a processed buffer has measured
+	 * it there is nothing to attribute to, which costs the first frame of
+	 * a stream and no more.
+	 */
+	statsFrameByTimestamp_[buffer->metadata().timestamp] = sequence;
+	while (statsFrameByTimestamp_.size() > kStatsTimestampsTracked)
+		statsFrameByTimestamp_.erase(statsFrameByTimestamp_.begin());
+
+	if (statsFrameOffset_) {
+		int frame = static_cast<int>(sequence) - *statsFrameOffset_;
+
+		if (frame >= 0 && frames_.count(frame))
+			ipa_->processStats(frame, buffer->cookie(), sensorControls);
+	}
 
 	stats_->queueBuffer(buffer);
 }
@@ -512,43 +543,40 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 	request->_d()->metadata().set(controls::SensorTimestamp,
 				buffer->metadata().timestamp);
 
-	/*
-	 * What the sensor was actually doing for this frame, which is this
-	 * file's to report rather than the IPA's: the IPA knows what it *asked*
-	 * for, and the sensor applies a control two frames later.
-	 * DelayedControls exists to hold exactly that difference, and it is
-	 * indexed by the sequence the frame arrived with.
-	 *
-	 * `AnalogueGain` is **not** reported with it, and the reason is sharper
-	 * than "the conversion lives in `libipa`" -- though it does, and a
-	 * pipeline handler has no include path to it.  The real difficulty is
-	 * that the two halves are held by different sides *at different
-	 * accuracies*.  Here is the frame's own gain code, exact, indexed by
-	 * the buffer's own sequence.  The IPA has the gain law, and it is told
-	 * a frame's controls too -- but by statsBufferReady(), which cannot say
-	 * which frame a statistics buffer belongs to and so hands over the
-	 * controls in force at the most recent frame start.  Reporting from
-	 * there would put a gain that is up to two frames stale beside an
-	 * exposure time that is exact, in one metadata list, and the two would
-	 * disagree exactly while the exposure was moving -- which is when
-	 * anyone would look.
-	 *
-	 * So it waits on one of two things: the front-end frame number reaching
-	 * the statistics buffer, which is an open item on the kernel side and
-	 * makes the IPA's pairing exact; or the gain law reaching this side.
-	 */
-	ControlList sensorControls = delayedCtrls_->get(buffer->metadata().sequence);
-	if (sensorControls.contains(V4L2_CID_EXPOSURE))
-		request->_d()->metadata().set(
-			controls::ExposureTime,
-			static_cast<int32_t>(sensorControls.get(V4L2_CID_EXPOSURE).get<int32_t>() *
-					     lineDuration_.get<std::micro>()));
-
 	for (auto it = frames_.begin(); it != frames_.end(); ++it) {
-		if (it->second.request == request) {
-			frames_.erase(it);
-			break;
+		if (it->second.request != request)
+			continue;
+
+		/*
+		 * How far this node's numbering runs ahead of the requests,
+		 * and therefore how to attribute a statistics buffer.  Both
+		 * buffers of one frame carry the frame's end timestamp, which
+		 * is what pairs them; the statistics half was recorded when it
+		 * arrived, which is always before this.
+		 *
+		 * Re-measured every frame rather than learned once, so a
+		 * dropped frame costs one frame of attribution instead of
+		 * corrupting it from there on.
+		 *
+		 * What the sensor was doing for this frame is no longer
+		 * reported here.  It has to be said beside the analogue gain,
+		 * in one list, and the gain can only come from the IPA -- it
+		 * is the IPA that holds the sensor's gain law.  Reporting the
+		 * exposure from here meant looking DelayedControls up with
+		 * this buffer's sequence, and libcamera has already subtracted
+		 * this node's anchor from that, so it was two frames stale --
+		 * measured, and stale exactly while the exposure was moving.
+		 */
+		auto stats = statsFrameByTimestamp_.find(buffer->metadata().timestamp);
+		if (stats != statsFrameByTimestamp_.end()) {
+			statsFrameOffset_ =
+				static_cast<int>(stats->second) -
+				static_cast<int>(it->first);
+			statsFrameByTimestamp_.erase(stats);
 		}
+
+		frames_.erase(it);
+		break;
 	}
 
 	pipe->completeBuffer(request, buffer);
@@ -806,16 +834,6 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 			LOG(ExynosBECore, Warning)
 				<< "The processed node does not report its crop;"
 				   " the noise reducer will meter as unscaled";
-
-		/*
-		 * The same two numbers the IPA reads, kept here so that a
-		 * frame's exposure can be reported in microseconds and its gain
-		 * as a multiplier when the image arrives.
-		 */
-		data->lineDuration_ = ipaConfig.sensorInfo.pixelRate
-				    ? ipaConfig.sensorInfo.minLineLength * 1.0s /
-					      ipaConfig.sensorInfo.pixelRate
-				    : 0.0s;
 
 		ret = data->ipa_->configure(ipaConfig, &data->ipaControls_);
 		if (ret)
