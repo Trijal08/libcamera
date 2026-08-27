@@ -84,6 +84,35 @@ constexpr const char *kParamsName = "exynos-becore parameters";
 constexpr const char *kFrontParamsName = "exynos-ispfe parameters";
 
 /*
+ * The four 10-bit Bayer mosaics the front end can deliver, each as the triple
+ * that has to agree: what V4L2 calls it on the raw node, what the subdev chain
+ * calls it, and what libcamera offers an application. The driver's own
+ * ispfe_formats[] is the same set.
+ */
+struct BayerFormat {
+	V4L2PixelFormat fourcc;
+	unsigned int code;
+	PixelFormat pixelFormat;
+};
+
+const BayerFormat kBayerFormats[] = {
+	{ V4L2PixelFormat(V4L2_PIX_FMT_SRGGB10), MEDIA_BUS_FMT_SRGGB10_1X10, formats::SRGGB10 },
+	{ V4L2PixelFormat(V4L2_PIX_FMT_SBGGR10), MEDIA_BUS_FMT_SBGGR10_1X10, formats::SBGGR10 },
+	{ V4L2PixelFormat(V4L2_PIX_FMT_SGRBG10), MEDIA_BUS_FMT_SGRBG10_1X10, formats::SGRBG10 },
+	{ V4L2PixelFormat(V4L2_PIX_FMT_SGBRG10), MEDIA_BUS_FMT_SGBRG10_1X10, formats::SGBRG10 },
+};
+
+const BayerFormat *bayerFormat(const V4L2PixelFormat &fourcc)
+{
+	for (const BayerFormat &fmt : kBayerFormats) {
+		if (fmt.fourcc == fourcc)
+			return &fmt;
+	}
+
+	return nullptr;
+}
+
+/*
  * The half of a tuning file's name that says which camera, for a phone whose
  * sensors do not all have distinct models. Null when the sensor publishes no
  * location, which is what a device tree without an `orientation` property
@@ -145,6 +174,14 @@ public:
 	Size outputSize() const { return outputSize_; }
 
 	Size rawSize() const { return rawSize_; }
+
+	/*
+	 * The mosaic this camera's sensor delivers, discovered at match: the
+	 * media-bus code for the subdev chain and the pixel format for the
+	 * stream, which are two names for one fact.
+	 */
+	PixelFormat rawFormat() const { return rawFormat_; }
+	unsigned int sensorCode() const { return sensorCode_; }
 
 	/* The node a configured stream runs on, and the stream it fills. */
 	V4L2VideoDevice *activeDevice()
@@ -217,6 +254,8 @@ public:
 private:
 	Size outputSize_;
 	Size rawSize_;
+	PixelFormat rawFormat_;
+	unsigned int sensorCode_ = 0;
 };
 
 class ExynosBECoreCameraConfiguration : public CameraConfiguration
@@ -359,19 +398,30 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 	if (ret)
 		return ret;
 
-	if (format.fourcc != V4L2PixelFormat(V4L2_PIX_FMT_SRGGB10)) {
+	/*
+	 * Which mosaic the receiver delivers is the sensor's, not a constant:
+	 * this phone's front camera reads out with both flip bits set, which
+	 * turns the same part's RGGB into BGGR. So take it from the node the
+	 * driver derived it on, and keep the pair -- the media-bus code for the
+	 * subdev chain, the pixel format for the stream -- rather than
+	 * recomputing either.
+	 */
+	const auto *bayer = bayerFormat(format.fourcc);
+	if (!bayer) {
 		LOG(ExynosBECore, Error)
 			<< "The raw node reports " << format.fourcc
-			<< ", not SRGGB10";
+			<< ", which is not a 10-bit Bayer mosaic";
 		return -EINVAL;
 	}
 
+	rawFormat_ = bayer->pixelFormat;
+	sensorCode_ = bayer->code;
 	rawSize_ = format.size;
 	properties_ = sensor_->properties();
 
 	LOG(ExynosBECore, Info)
 		<< "Back end produces " << outputSize_ << " NV21, receiver "
-		<< rawSize_ << " SRGGB10, from " << sensor_->model();
+		<< rawSize_ << " " << rawFormat_ << ", from " << sensor_->model();
 
 	return 0;
 }
@@ -661,14 +711,16 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 
 	/*
 	 * The format decides which of the graph's two outputs this is. An
-	 * application that asked for the raw role got SRGGB10 from
-	 * generateConfiguration(); one that built a configuration by hand and
-	 * named a format neither node offers gets the processed path, which is
-	 * the one it almost certainly wanted.
+	 * application that asked for the raw role got this sensor's mosaic
+	 * from generateConfiguration(); one that built a configuration by hand
+	 * and named a format neither node offers gets the processed path,
+	 * which is the one it almost certainly wanted.
 	 */
-	raw_ = cfg.pixelFormat == formats::SRGGB10;
+	const PixelFormat rawFormat = data_->rawFormat();
 
-	const PixelFormat wanted = raw_ ? formats::SRGGB10 : formats::NV21;
+	raw_ = cfg.pixelFormat == rawFormat;
+
+	const PixelFormat wanted = raw_ ? rawFormat : formats::NV21;
 
 	if (cfg.pixelFormat != wanted) {
 		cfg.pixelFormat = wanted;
@@ -743,7 +795,7 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
 	}
 
 	const bool raw = roles[0] == StreamRole::Raw;
-	const PixelFormat pixelFormat = raw ? formats::SRGGB10 : formats::NV21;
+	const PixelFormat pixelFormat = raw ? data->rawFormat() : formats::NV21;
 	/*
 	 * The processed default is stated rather than read back from the node.
 	 * The node holds whatever it was last set to, so reading it would make
@@ -804,7 +856,7 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 	 * with nothing saying which one it was.
 	 */
 	V4L2SubdeviceFormat sensorFormat = {};
-	sensorFormat.code = MEDIA_BUS_FMT_SRGGB10_1X10;
+	sensorFormat.code = data->sensorCode();
 	sensorFormat.size = data->sensor_->resolution();
 
 	ret = data->sensor_->setFormat(&sensorFormat);
