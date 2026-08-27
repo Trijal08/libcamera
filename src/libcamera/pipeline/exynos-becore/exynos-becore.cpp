@@ -108,7 +108,6 @@ public:
 	void paramsComputed(unsigned int frame, unsigned int bytesused,
 			    unsigned int frontEndBytesused);
 	void statsBufferReady(FrameBuffer *buffer);
-	void frameStart(uint32_t sequence) { lastFrameStart_ = sequence; }
 	void setSensorControls(const ControlList &controls);
 
 	/*
@@ -161,7 +160,6 @@ public:
 	std::vector<std::unique_ptr<FrameBuffer>> statsBuffers_;
 	static constexpr unsigned int frontParamsCookieBase = 32;
 	static constexpr unsigned int statsCookieBase = 64;
-	uint32_t lastFrameStart_ = 0;
 
 	/*
 	 * One entry per request in flight, keyed by the frame number the IPA is
@@ -297,7 +295,6 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 							  delays);
 	receiver_->frameStart.connect(delayedCtrls_.get(),
 				      &DelayedControls::applyControls);
-	receiver_->frameStart.connect(this, &ExynosBECoreCameraData::frameStart);
 
 	/*
 	 * Take both sizes from the nodes themselves. A driver that grew a
@@ -474,16 +471,17 @@ void ExynosBECoreCameraData::statsBufferReady(FrameBuffer *buffer)
 		return;
 
 	/*
-	 * The buffer's own sequence counts *this node's buffers*, not sensor
-	 * frames -- the frame it was metered from is named inside the payload,
-	 * which only the IPA reads. So the controls handed over are the ones in
-	 * force at the most recent frame start rather than at that frame
-	 * exactly. The AGC is damped and two frames of slack cost it nothing;
-	 * the exact pairing wants the front-end frame number carried on the
-	 * buffer, which is an open item on the kernel side.
+	 * The buffer's sequence is the frame it was metered from, so the
+	 * controls handed over are that frame's own rather than whatever was in
+	 * force at the most recent frame start -- which was up to two frames
+	 * out, and out by the most exactly while an exposure loop was moving.
+	 *
+	 * DelayedControls is indexed by the same numbering, because it is
+	 * driven by the front end's frame starts; that is the whole reason this
+	 * works with no bookkeeping in between.
 	 */
 	ipa_->processStats(buffer->metadata().sequence, buffer->cookie(),
-			   delayedCtrls_->get(lastFrameStart_));
+			   delayedCtrls_->get(buffer->metadata().sequence));
 
 	stats_->queueBuffer(buffer);
 }
