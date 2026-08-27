@@ -56,6 +56,19 @@ struct IPASessionConfiguration {
 	} lens;
 
 	/*
+	 * The back end's geometry, and the one number of it a tuning tree is
+	 * keyed on. `SCALER_RATIO` is the crop over the chain -- the same
+	 * quantity the driver derives YUVNR's BINNING register from, and the
+	 * vendor takes the scaler's ratios from the crop the same way. It is
+	 * fixed for a configuration rather than per frame.
+	 */
+	struct {
+		Rectangle crop;
+		Size size;
+		double scalerRatio;
+	} chain;
+
+	/*
 	 * A raw stream runs the front end and nothing else -- no back-end
 	 * parameters buffer exists for it, and today no statistics are queued
 	 * either. Algorithms that only reach the back end sit out.

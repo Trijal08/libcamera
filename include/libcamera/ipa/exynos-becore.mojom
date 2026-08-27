@@ -7,6 +7,16 @@ import "include/libcamera/ipa/core.mojom";
 struct IPAConfigInfo {
 	libcamera.IPACameraSensorInfo sensorInfo;
 	libcamera.ControlInfoMap sensorControls;
+
+	/*
+	 * The back end's own geometry, which one of the tuning trees is keyed
+	 * on: the crop the chain is taken from, read back from the driver
+	 * rather than derived here, and the chain itself. Their ratio is the
+	 * vendor's SCALER_RATIO axis and it is the same quantity the driver
+	 * derives YUVNR's BINNING register from.
+	 */
+	libcamera.Rectangle crop;
+	libcamera.Size chain;
 };
 
 interface IPAExynosBECoreInterface {

@@ -796,6 +796,20 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 		ipaConfig.sensorControls = data->sensor_->controls();
 
 		/*
+		 * The crop the chain is taken from, asked of the driver rather
+		 * than derived here: the processed node reports the rectangle
+		 * it is programmed with through the selection API, and one of
+		 * the IPA's tuning trees is keyed on its ratio to the chain.
+		 * A node that does not answer leaves the rectangle empty and
+		 * the IPA falls back to a ratio of 1.
+		 */
+		ipaConfig.chain = outputFormat.size;
+		if (dev->getSelection(V4L2_SEL_TGT_CROP, &ipaConfig.crop))
+			LOG(ExynosBECore, Warning)
+				<< "The processed node does not report its crop;"
+				   " the noise reducer will meter as unscaled";
+
+		/*
 		 * The same two numbers the IPA reads, kept here so that a
 		 * frame's exposure can be reported in microseconds and its gain
 		 * as a multiplier when the image arrives.
