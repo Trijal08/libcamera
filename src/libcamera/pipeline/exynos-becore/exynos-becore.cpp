@@ -8,7 +8,7 @@
  * The graph is fixed. ISPFE registers the media device and every link in it is
  * ENABLED and IMMUTABLE, so there is no path to choose:
  *
- *   imx712 -> "exynos-ispfe csis1" -> "exynos-ispfe capture"     (raw Bayer)
+ *   imx712 -> "exynos-ispfe csis"  -> "exynos-ispfe capture"     (raw Bayer)
  *                                  -> "exynos-becore input"      (the back end)
  *
  * The other three nodes -- the front end's statistics, the back end's
@@ -75,7 +75,7 @@ namespace {
 constexpr Size kDefaultOutputSize{ 4000, 3000 };
 
 /* The entity names the driver registers, which are the handler's contract. */
-constexpr const char *kReceiverName = "exynos-ispfe csis1";
+constexpr const char *kReceiverName = "exynos-ispfe csis";
 constexpr const char *kRawName = "exynos-ispfe capture";
 constexpr const char *kStatsName = "exynos-ispfe statistics";
 constexpr const char *kInputName = "exynos-becore input";
