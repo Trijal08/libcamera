@@ -3318,6 +3318,196 @@ algorithms:
           16384
         ]
 
+  # The sharpener's tuning, as a table over analog gain.
+  #
+  # From
+  # research/data/camera-apex-config/camera/tegu_rear_leshenuw_wide.binarypb,
+  # the vendor's own tuning for this camera.  `SHARPENHANCER` is what
+  # decides how the picture's detail looks -- three spatial bands, a
+  # flat/edge/texture classifier, a limit on how far any pixel may
+  # move, and injected noise so the result does not look plastic --
+  # and the driver's default under it is the block's own bypass, which
+  # is visibly softer.
+  #
+  # **The shipped tree has two axes and only one of them is live**:
+  # `GAIN` over `EXP_RATIO`.  The exposure ratio is the long exposure's
+  # total over the short one's, and on a single-exposure readout the
+  # vendor's own code answers **exactly 1** -- `lyric::GetExposureRatio`
+  # returns 1.0f unless the mode is `kDualExposure`, and the zuma
+  # BE-core adapter beside it does the same.  This readout has one
+  # exposure, so the nodes below are the tree sampled at ratio 1 and
+  # the second axis is not a lost degree of freedom.  A staggered-HDR
+  # readout would need it back; regenerating this file is where that
+  # goes.
+  #
+  # Values are the block's own integers at the fixed point each field
+  # is specified at, already carrying the vendor's `round(f * scale)`,
+  # so the IPA interpolates what it will send rather than re-deriving
+  # an encode.  Blending the encoded values instead of the floats they
+  # came from costs at most one count, which
+  # `tools/camera-sharpener-encode.py --check` measures.
+  #
+  # `enables` is `static_param`, which the interpolator never touches:
+  # one message for the whole tuning, so it is stated once rather than
+  # carried per node.  Two of them are worth knowing.  **The face path
+  # is off** in this camera's own tuning, which is convenient: mainline
+  # has no face detector, and the driver states the block's five face
+  # rectangles -- and its five region ones, and its 98-word confidence
+  # map -- as the empty they are in all 426 captured vendor programs.
+  # And the content detector is **on with only its fifth class**, so
+  # the four named ones below it are carried and do nothing.
+  - Sharpen:
+      enables:
+        enable_low_power:                      0
+        enable_texture_index:                  1
+        enable_edge_index:                     1
+        enable_gf_sharp:                       1
+        enable_invs_halo:                      1
+        enable_wide_sharp:                     0
+        enable_wide_sharp_lc:                  1
+        enable_radial_correction:              0
+        enable_noise:                          1
+        enable_noise_radial_correction:        1
+        enable_edge_gain:                      1
+        enable_texture_gain:                   1
+        enable_desat_gray:                     0
+        enable_desat_edge:                     0
+        enable_content_detector:               1
+        enable_content_skin:                   0
+        enable_content_skinb:                  0
+        enable_content_sky:                    0
+        enable_content_grass:                  0
+        enable_content_extra:                  1
+        enable_face_beautification:            0
+        enable_face_beautification_sharp:      0
+        enable_face_beautification_noise:      0
+        enable_face_beautification_brightness: 0
+      nodes:
+        - gain: [ 1, 1.01 ]
+          values: [
+                   77,      19,      10,      19,      10,      36,      19,      36,
+                   19,      19,      10,      19,      10,      36,      19,      36,
+                   19,      23,      23,      23,      23,      61,      61,      26,
+                   13,      31,      31,      15,      13,      64,      64,      26,
+                   26,      89,     102,      51,      26,      31,      31,      26,
+                   15,      46,      41,      28,      15,      46,      38,      28,
+                   23,      33,      36,      38,      45,      38,      33,      29,
+                   26,      49,      51,      58,      73,      58,      51,      45,
+                   38,      38,      38,      41,      45,      41,      38,      33,
+                   29,      36,      45,      58,      63,      54,      45,      38,
+                   32,      30,      30,      30,      30,      30,      30,      30,
+                   30,       1,      10,       5,      10,       5,      51,      38,
+                  102,     511,     123,       0,       0,       0,       0,    4096,
+                   12,      14,      14,       2,       2,       2,      45,      45,
+                  283,      50,      50,     451,      50,      50,     456,     155,
+                  163,     163,     155,     155,     129,      96,      48,       8,
+                    0,    2200,    3801,       4,       4,     375,     114,    -768,
+                   48,      48,     560,     280,     768,     256,     256,     250,
+                  358,       0,     768,     768,     900,    1000,     921,     209,
+                   96,     239,      47,      24,    1720,    1280,    1249,     900,
+                 1943,      60,      60,       0,       0,       5,       8,       6,
+                   16,      10,       0,      -8,      -6,       0,       0,       8,
+                    6,      11,      11,       8,       0,     224,       0,      63,
+                    9,       3,       5,       4,       4,       4,       0,       0,
+                    0,       0,       0,       0,       0,       0,       0,       0,
+                   92,     547,       0,       0,     800,     900,       0,       4,
+                    3,       5,       4,       4,       4,       0,       0,       0,
+                  256,       0
+          ]
+        - gain: [ 4, 4.01 ]
+          values: [
+                   77,      39,      22,      39,      22,      72,      39,      72,
+                   39,      39,      22,      39,      22,      72,      39,      72,
+                   39,      23,      23,      23,      23,      61,      61,      26,
+                   13,      31,      31,      15,      13,      64,      64,      26,
+                   26,      89,     102,      51,      26,      31,      31,      26,
+                   15,      46,      41,      28,      15,      46,      38,      28,
+                   23,      33,      36,      38,      45,      38,      33,      29,
+                   26,      49,      51,      58,      73,      58,      51,      45,
+                   38,      38,      38,      41,      45,      41,      38,      33,
+                   29,      36,      45,      58,      63,      54,      45,      38,
+                   32,      30,      30,      30,      30,      30,      30,      30,
+                   30,       1,      10,       5,      10,       5,      51,      31,
+                  102,     409,     123,       0,       0,       0,       0,    4096,
+                   12,      14,      14,       2,       2,       2,      45,      45,
+                  283,      50,      50,     451,      50,      50,     456,     155,
+                  163,     163,     155,     155,     129,      96,      48,       8,
+                    0,    2200,    3801,       4,       4,     375,     114,    -768,
+                   48,      48,     560,     280,     768,     256,     256,     250,
+                  358,       0,     768,     768,     900,    1000,     921,     209,
+                   96,     239,      47,      24,    1720,    1280,    1249,     900,
+                 1943,      60,      60,       0,       0,       5,       8,       6,
+                   16,      10,       0,      -8,      -6,       0,       0,       8,
+                    6,      11,      11,       8,       0,     224,       0,      63,
+                    9,       3,       5,       4,       4,       4,       0,       0,
+                    0,       0,       0,       0,       0,       0,       0,       0,
+                   92,     547,       0,       0,     800,     900,       0,       4,
+                    3,       5,       4,       4,       4,       0,       0,       0,
+                  256,       0
+          ]
+        - gain: [ 16, 16.01 ]
+          values: [
+                   38,      38,      38,      38,      38,      61,      60,      61,
+                   60,      38,      38,      38,      38,      61,      60,      61,
+                   60,      57,      57,      57,      57,      51,      51,      26,
+                   13,      16,      16,      13,       8,      32,      32,      13,
+                    8,      10,      10,      10,      10,      12,      12,      12,
+                   12,      51,      51,      18,      13,      38,      38,      15,
+                   13,      15,      15,      31,      92,     123,     123,      61,
+                   15,      15,      15,      15,      46,      77,      77,      31,
+                   15,      15,      15,      15,      46,      61,      38,      26,
+                   15,      15,      15,      15,      46,      61,      38,      26,
+                   15,       6,       6,      10,      15,      20,      14,      14,
+                   13,       1,      18,      18,      18,      18,      77,      51,
+                  511,     511,     123,       0,       0,       0,       0,    4096,
+                   12,      15,      14,       2,       2,       2,      50,      50,
+                  257,      50,      50,     449,      50,      50,     449,     256,
+                  222,     212,     181,     169,     129,      96,      48,       8,
+                    7,    3502,    3801,      24,       4,     375,     100,    -768,
+                   48,      48,     560,     280,     768,     256,     256,     250,
+                  256,       0,     768,     768,     900,    1000,     921,     209,
+                   96,     239,      47,      24,    1720,    1280,    1249,     699,
+                 1943,      60,      60,       0,       0,       5,       8,       6,
+                   16,      10,       0,      -4,      -6,       0,       0,       4,
+                    4,       8,      10,       8,       0,     224,       0,      63,
+                    9,       3,       5,       4,       4,       4,       0,       0,
+                    0,       0,       0,       0,       0,       0,       0,       0,
+                   92,     547,       0,       0,     690,     900,       1,       4,
+                    3,       5,       4,       4,       4,       0,       0,       0,
+                  256,       0
+          ]
+        - gain: [ 64, 64.01 ]
+          values: [
+                   38,     125,      56,     125,      56,     199,      95,     199,
+                   95,     125,      56,     125,      56,     199,      95,     199,
+                   95,     105,     105,     105,     105,      51,      51,      26,
+                   13,      16,      16,      13,       8,      32,      32,      13,
+                    8,      10,      10,      10,      10,      12,      12,       8,
+                    8,      29,      22,      15,      13,      26,      23,      13,
+                   10,      15,      15,      31,      92,     123,     123,      61,
+                   15,      15,      15,      15,      46,      77,      77,      31,
+                   15,       8,       8,       8,      31,      35,      38,      26,
+                   15,       8,       8,       8,      31,      35,      38,      26,
+                   15,      25,      25,      25,      22,      20,      20,      20,
+                   20,       0,      18,      18,      18,      18,      64,      38,
+                  511,     409,     123,       0,       0,       0,       0,    4096,
+                    5,       7,       6,       2,       2,       2,      50,      50,
+                  257,      50,      50,     449,      50,      50,     449,     256,
+                  222,     212,     181,     169,     129,      96,      48,       8,
+                    1,    3502,    3801,      24,       4,     375,     100,    -768,
+                   48,      48,     560,     280,     768,     256,     256,     250,
+                  256,       0,     768,     768,     900,    1000,     921,     209,
+                   96,     239,      47,      24,    1720,    1280,    1249,     699,
+                 1943,      60,      60,       0,       0,       5,       8,       6,
+                   16,      10,       0,      -4,      -6,       0,       0,       4,
+                    4,       8,      10,       8,       6,     224,       0,      63,
+                    9,       3,       5,       4,       4,       4,       0,       0,
+                    0,       0,       0,       0,       0,       0,       0,       0,
+                   92,     547,       0,       0,     690,     900,       1,       4,
+                    3,       5,       4,       4,       4,       0,       0,       0,
+                  256,       0
+          ]
+
   # The output tone curve, 65 samples per channel at Q14 on the
   # block's own non-uniform input grid.
   #
