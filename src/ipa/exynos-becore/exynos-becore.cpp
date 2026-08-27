@@ -293,12 +293,33 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo,
 	if (sensor)
 		return sensor;
 
+	/*
+	 * The back end's geometry, and the ratio one tuning tree is keyed on.
+	 * The crop is the driver's own answer rather than this side's guess --
+	 * the processed node reports it through the selection API -- so a
+	 * change of policy there reaches the tree without anything here
+	 * knowing the policy.
+	 *
+	 * A zero either way means the handler could not read it, and a ratio of
+	 * 1 then puts the tree at its bottom node, which is where a full-size
+	 * chain sits anyway.
+	 */
+	config.chain.crop = configInfo.crop;
+	config.chain.size = configInfo.chain;
+	config.chain.scalerRatio =
+		configInfo.crop.width && configInfo.chain.width
+			? static_cast<double>(configInfo.crop.width) /
+				  configInfo.chain.width
+			: 1.0;
+
 	LOG(IPAExynosBECore, Info)
 		<< "Exposure " << config.sensor.minExposure << ".."
 		<< config.sensor.maxExposure << ", analogue gain "
 		<< config.sensor.minGainCode << ".." << config.sensor.maxGainCode
 		<< ", line " << config.sensor.lineDuration.get<std::micro>()
-		<< " us";
+		<< " us; chain " << configInfo.chain << " from crop "
+		<< configInfo.crop << ", scaler ratio "
+		<< config.chain.scalerRatio;
 
 	for (const auto &a : algorithms()) {
 		Algorithm *algo = static_cast<Algorithm *>(a.get());
