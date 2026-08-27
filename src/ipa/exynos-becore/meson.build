@@ -7,6 +7,7 @@ ipa_name = 'ipa_exynos_becore'
 
 exynos_becore_ipa_sources = files([
     'exynos-becore.cpp',
+    'tuning_tree.cpp',
 ])
 
 exynos_becore_ipa_sources += exynos_becore_ipa_algorithms
