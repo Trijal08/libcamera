@@ -44,14 +44,27 @@ enum exynos_ispfe_stats_version {
  *	The post-shading auto exposure grid, :c:type:`exynos_ispfe_stats_ae`
  *
  * %EXYNOS_ISPFE_STATS_HISTOGRAM:
- *	The per-pixel RGBY histogram is present, in @histogram.
+ *	The per-pixel RGBY histogram of the first region of interest is
+ *	present, in @histogram.
  * %EXYNOS_ISPFE_STATS_FLICKER:
  *	The per-row sums are present, in @flicker.
+ * %EXYNOS_ISPFE_STATS_LSC:
+ *	The lens shading grid, :c:type:`exynos_ispfe_stats_lsc`
+ * %EXYNOS_ISPFE_STATS_MOTION:
+ *	The motion metering map, :c:type:`exynos_ispfe_stats_motion`
+ * %EXYNOS_ISPFE_STATS_HISTOGRAM_ROI1:
+ *	The histogram of the second region of interest, in @histogram_roi1
+ * %EXYNOS_ISPFE_STATS_HISTOGRAM_ROI2:
+ *	The histogram of the third, in @histogram_roi2
  */
 #define EXYNOS_ISPFE_STATS_AWB			(1U << 0)
 #define EXYNOS_ISPFE_STATS_AE			(1U << 1)
 #define EXYNOS_ISPFE_STATS_HISTOGRAM		(1U << 2)
 #define EXYNOS_ISPFE_STATS_FLICKER		(1U << 3)
+#define EXYNOS_ISPFE_STATS_LSC			(1U << 4)
+#define EXYNOS_ISPFE_STATS_MOTION		(1U << 5)
+#define EXYNOS_ISPFE_STATS_HISTOGRAM_ROI1	(1U << 6)
+#define EXYNOS_ISPFE_STATS_HISTOGRAM_ROI2	(1U << 7)
 
 /**
  * enum exynos_ispfe_params_block_type - Parameters block type
@@ -64,10 +77,11 @@ enum exynos_ispfe_stats_version {
  *	:c:type:`exynos_ispfe_params_lens_shading`
  * @EXYNOS_ISPFE_PARAM_BLOCK_SENTINEL: Not a block type; the number of them
  *
- * The front end applies white balance before it meters, so the gains are both
- * what balances the picture and what the exposure and white balance grids are
- * measured through. Nothing about them is knowable to the kernel: they are an
- * estimate of the illuminant, which is what an AWB algorithm exists to make.
+ * The white balance gains are the one thing here that nothing about is knowable
+ * to the kernel: they are an estimate of the illuminant, which is what an AWB
+ * algorithm exists to make. What they do **not** change is what the metering
+ * grids report, which are metered above that stage -- see
+ * :c:type:`exynos_ispfe_params_white_balance`.
  *
  * A block carries values in the units the block is specified in, never a
  * register, an address or a command.
@@ -120,6 +134,20 @@ enum exynos_ispfe_params_block_type {
  * @header: The parameters block header
  * @gains: Four unsigned Q12 gains, indexed by %EXYNOS_ISPFE_WB_RED and its
  *	siblings
+ *
+ * **The statistics grids are metered before this stage** [HW 2026-08-27], so
+ * a gain sent here changes the picture and does not change what the next
+ * buffer of :c:type:`exynos_ispfe_stats_buffer` reports. An algorithm's
+ * estimate off those grids is therefore an absolute one -- the gain to ask for
+ * next, not a correction to the gain in force.
+ *
+ * Two measurements say so. On the raw path, where the driver replays the
+ * recipe's own gains of 1.6633 and 2.1101 on red and blue, all four colours of
+ * all three grids fit a raw frame of the same scene with the *same* slope to
+ * 0.03%; and on the back-end path, with an auto white balance loop settled at
+ * 1.9663x red and 1.7234x blue, the illuminant the same grids report is still
+ * 1.9664 and 1.7234. A grid metered through the gains would have reported
+ * unity there.
  *
  * Each gain is at least one -- a gain of zero is a channel switched off rather
  * than balanced, which no white balance wants -- and at most
@@ -201,7 +229,7 @@ struct exynos_ispfe_params_white_balance {
  * window placed over the scene's luma, far below it, and with coring at its
  * maximum, the white balance grid's counts and means do not move. They are real
  * fields at read offsets and the driver programs them, so they most likely gate
- * the per-colour quantities :c:type:`exynos_ispfe_stats_awb_region` still
+ * the per-colour quantities :c:type:`exynos_ispfe_stats_rggb_region` still
  * carries as reserved; until something decodes those, a consumer has no way to
  * observe what they did, and this interface does not pretend otherwise.
  *
@@ -209,9 +237,11 @@ struct exynos_ispfe_params_white_balance {
  * sample in the frame, and is refused rather than metered.
  *
  * The two grids take their own thresholds and are not two views of one
- * setting: the exposure grid is metered after lens shading -- the hardware's
- * own name for its tap says so -- so the two see the same scene at different
- * levels.
+ * setting. What they are *not* is two points in the chain: both are metered
+ * after lens shading correction, and with the unity table the driver ships
+ * they return bit-identical sums wherever neither excludes a sample
+ * [HW 2026-08-27]. The grid metered before that stage is
+ * :c:type:`exynos_ispfe_stats_lsc`, and nothing here configures it.
  *
  * The vendor's own values are 32256 and 0 for the white balance grid and
  * %EXYNOS_ISPFE_METERING_SAMPLE_MAX and %EXYNOS_ISPFE_METERING_EXCLUDE_NONE
@@ -280,12 +310,16 @@ struct exynos_ispfe_params_metering {
  *
  * This is the only place in the graph where shading can be corrected: the back
  * end has no such stage. What it corrects is everything downstream of it,
- * which is the processed image **and the exposure statistics** -- those are
- * metered after this stage, and moving the grid moves them. What it does not
- * reach is the raw output, which leaves the receiver before this stage runs:
- * a grid sent while the raw path is streaming still changes
- * :c:type:`exynos_ispfe_stats_ae` and still changes nothing in the raw
- * buffers.
+ * which is the processed image and **two of the three metering grids** --
+ * :c:type:`exynos_ispfe_stats_ae` and :c:type:`exynos_ispfe_stats_awb` are
+ * metered after this stage, and moving the grid moves both.
+ *
+ * What it does **not** reach is the raw output, which leaves the receiver
+ * before this stage runs, and :c:type:`exynos_ispfe_stats_lsc`, which is
+ * metered above it. So a grid sent while the raw path is streaming changes the
+ * exposure and white balance grids, and changes neither the raw buffers nor
+ * the lens shading grid -- which is what makes that grid an estimate of the
+ * falloff rather than a view of the correction.
  *
  * A grid is per unit and per readout rather than per scene. Measured over 54
  * captured vendor programs, a table is the same table across the frames of one
@@ -366,7 +400,7 @@ struct exynos_ispfe_stats_grid_header {
 };
 
 /**
- * struct exynos_ispfe_stats_awb_region - One region of the white balance grid
+ * struct exynos_ispfe_stats_rggb_region - One region of an RGGB metering grid
  *
  * @sum: Sums of the accepted samples, in R, Gr, Gb and B order
  * @reserved0: Two further retained per-colour quantities, meaning unknown
@@ -383,8 +417,18 @@ struct exynos_ispfe_stats_grid_header {
  * counts add up to the number of samples the region's cell contains, and that
  * identity over the whole grid is the cheapest check that a buffer holds one
  * complete frame rather than a torn one.
+ *
+ * **Two grids carry this record**, :c:type:`exynos_ispfe_stats_awb` and
+ * :c:type:`exynos_ispfe_stats_lsc`, and they are two instances of one hardware
+ * writer rather than a resemblance: Lyric reads both through a single
+ * `lyric::LmpAwbLscStatsOutput`, whose ``GetRggbRegionStatsV2`` is where the
+ * field names below come from, and its allocator builds one for
+ * ``outputs.awb_stats`` and one for ``outputs.lsc_stats`` from the same call.
+ * The two blocks' register layouts are the same too -- what differs between
+ * them is the thresholds and the luma weights each is programmed with, not
+ * what it writes.
  */
-struct exynos_ispfe_stats_awb_region {
+struct exynos_ispfe_stats_rggb_region {
 	__s32 sum[4];
 	__s32 reserved0[8];
 	__u16 usable_count;
@@ -420,7 +464,22 @@ struct exynos_ispfe_stats_awb_region {
  * which is the whole of the difference.
  *
  * These statistics are metered after lens shading correction, so they describe
- * the corrected picture rather than the sensor's raw response.
+ * the corrected picture rather than the sensor's raw response -- measured, not
+ * taken from the tap's name; see :c:type:`exynos_ispfe_stats_lsc`, which is
+ * the grid on the other side of that stage.
+ *
+ * **A sample at the sensor's own maximum reads 32727 here** [HW 2026-08-27],
+ * so that is where this domain ends and %EXYNOS_ISPFE_METERING_SAMPLE_MAX is
+ * forty counts above anything the grid can contain. Two ways, agreeing to
+ * 0.12%: a region where all 1024 samples of a colour sit at the ten-bit
+ * sensor's 1023 reports exactly 32727, and the affine fit of this grid against
+ * a raw frame of the same scene -- 34.09 counts per raw count with the black
+ * level at 64.1 -- predicts 34.09 * (1023 - 64.1) = 32689 for that sample.
+ *
+ * It is worth stating because it is the number a consumer normalises by, and
+ * because the range is *not* the fourteen bits a mean over a normal scene
+ * suggests: a metering domain whose top is assumed at 16383 calls a ninth of
+ * an ordinary frame clipped, and an exposure loop built on that under-exposes.
  */
 struct exynos_ispfe_stats_ae_region {
 	__s32 sum[4];
@@ -445,7 +504,7 @@ struct exynos_ispfe_stats_ae_region {
  */
 struct exynos_ispfe_stats_awb {
 	struct exynos_ispfe_stats_grid_header header;
-	struct exynos_ispfe_stats_awb_region regions[EXYNOS_ISPFE_STATS_REGIONS];
+	struct exynos_ispfe_stats_rggb_region regions[EXYNOS_ISPFE_STATS_REGIONS];
 };
 
 /**
@@ -458,6 +517,55 @@ struct exynos_ispfe_stats_awb {
 struct exynos_ispfe_stats_ae {
 	struct exynos_ispfe_stats_grid_header header;
 	struct exynos_ispfe_stats_ae_region regions[EXYNOS_ISPFE_STATS_REGIONS];
+};
+
+/**
+ * struct exynos_ispfe_stats_lsc - The lens shading grid
+ *
+ * @header: What the hardware recorded about this grid
+ * @regions: The metered regions, indexed as for
+ *	:c:type:`exynos_ispfe_stats_awb`
+ *
+ * The third of the front end's rectangular metering grids, and the second to
+ * carry :c:type:`exynos_ispfe_stats_rggb_region` -- see that type for why the
+ * record is shared rather than merely alike. Its name is the hardware's own:
+ * the recipe's tap is ``lmp/lsc_stats`` and Lyric's allocator calls its buffer
+ * ``outputs.lsc_stats``.
+ *
+ * **This is the one grid metered before lens shading correction**, and the
+ * other two are metered after it [HW 2026-08-27]. Which is what the tap is
+ * for: an estimate of the falloff has to see the falloff. It was measured by
+ * sending :c:type:`exynos_ispfe_params_lens_shading` a table with twice the
+ * gain at the corners as at the centre and fitting all three grids against a
+ * raw frame of the same scene -- the raw output leaves the receiver before any
+ * of this runs, so a grid upstream of the correction stays an affine function
+ * of it with constant coefficients and one downstream does not. This grid held
+ * at an R-squared of 0.99997 with a radial residual correlation of +0.09; the
+ * exposure grid fell to 0.948 at +0.72, and the two grids' per-colour ratio
+ * ran from 1.04 at the centre of the field to 1.80 at its corners.
+ *
+ * **With the table the driver ships, that costs one part in 4096 and nothing
+ * else** [HW 2026-08-27]. Its default shading grid is unity, so the stage it
+ * straddles is a unit gain: the exposure and white balance grids come back
+ * *bit-identical* to each other in every region where neither excludes a
+ * sample, and this one reads about one Q12 step above them, which is the
+ * rounding of that multiply. So a consumer must not expect a difference here
+ * until something sends a real calibration -- and must not assume there is
+ * none once something does.
+ *
+ * The one thing the vendor's own allocator does say is that this grid's
+ * geometry is not negotiable where the white balance grid's is: it builds this
+ * one at a hardcoded 64 x 48 and that one from the request's fields.
+ *
+ * The thresholds and luma weights it is programmed with are its own and are
+ * not the white balance grid's -- the vendor ships -30000 and 31500 here
+ * against 0 and 32256 there -- so what its counts exclude is a different set
+ * of samples. :c:type:`exynos_ispfe_params_metering` does not reach this block
+ * yet.
+ */
+struct exynos_ispfe_stats_lsc {
+	struct exynos_ispfe_stats_grid_header header;
+	struct exynos_ispfe_stats_rggb_region regions[EXYNOS_ISPFE_STATS_REGIONS];
 };
 
 /*
@@ -484,6 +592,8 @@ struct exynos_ispfe_stats_ae {
 #define EXYNOS_ISPFE_HISTOGRAM_LUMA		3
 #define EXYNOS_ISPFE_HISTOGRAM_PLANES		4
 #define EXYNOS_ISPFE_HISTOGRAM_BINS		512
+/* How many regions of interest the block meters, each into its own result. */
+#define EXYNOS_ISPFE_HISTOGRAM_ROIS		3
 /* The bits of @exynos_ispfe_stats_histogram.bins_log2 that carry the count. */
 #define EXYNOS_ISPFE_HISTOGRAM_BINS_MASK	0x1f
 
@@ -497,15 +607,26 @@ struct exynos_ispfe_stats_ae {
  * @bins: Per plane, how many samples fell in each bin
  * @total: Per plane, how many samples the histogram counted at all
  *
- * Unlike the two grids this has no spatial resolution: it is one distribution
+ * Unlike the grids this has no spatial resolution: it is one distribution
  * over a region of the frame, where they are means over 64 x 48 regions. The
  * two are complementary rather than ordered -- a quantile is not derivable from
  * a mean, and a weighted metering is not derivable from a distribution -- and
  * an exposure algorithm that wants constraint modes needs this one.
  *
  * The block writes **three** of these, one per region of interest, and this
- * interface carries the first. The other two are allocated and written and
- * nothing reads them; what the three regions are is not decoded.
+ * interface carries all three: this structure is the first, and
+ * @exynos_ispfe_stats_buffer.histogram_roi1 and
+ * @exynos_ispfe_stats_buffer.histogram_roi2 are the other two. They are three
+ * independent windows on one frame, so what separates them is the region each
+ * was given -- and **every recipe gives all three the same region**, so as
+ * shipped the three results describe the same pixels. That makes them a
+ * measurement of the path rather than of the picture: three writes by one
+ * block into three allocations, which have to agree bin for bin, and a
+ * disagreement is a torn copy rather than a scene.
+ *
+ * %EXYNOS_ISPFE_HISTOGRAM_ROIS is the count. Their geometry is not in this
+ * interface -- like the grids' regions it comes from the format -- and nothing
+ * lets a consumer choose it yet.
  *
  * **Only the first ``1 << (@bins_log2 & 0x1f)`` bins of each plane are
  * written**, and the recipes program 256 where the stride is 512. Take the
@@ -530,7 +651,7 @@ struct exynos_ispfe_stats_ae {
  * @reserved0 -- so it is **not** reset between frames and a torn buffer carries
  * the previous occupant's totals rather than zeros.
  *
- * The first 64 bytes are the hardware's, in the same place the two grids keep
+ * The first 64 bytes are the hardware's, in the same place the grids keep
  * their own metadata area, and nothing has decoded them. They are not assumed
  * to have the grids' layout.
  */
@@ -566,13 +687,13 @@ struct exynos_ispfe_stats_histogram {
  * converts a period in entries to one in seconds, and @rows is half the
  * picture height rather than the whole of it.
  *
- * The samples are the ones the two grids meter -- after black level
- * subtraction and with the gains applied -- rather than the sensor's. The same
- * fit puts the slope at 34.06 and the intercept at 64.1 counts a sample, which
- * is the black level, and the mean per sample agrees with the white balance
- * grid's own mean over the same frame to 1%.
+ * The samples are the ones the metering grids see -- after black level
+ * subtraction, and *not* through the white balance gains -- rather than the
+ * sensor's. The same fit puts the slope at 34.06 and the intercept at 64.1
+ * counts a sample, which is the black level, and the mean per sample agrees
+ * with the white balance grid's own mean over the same frame to 1%.
  *
- * Where the two grids and the histogram resolve the picture in space and in
+ * Where the grids and the histograms resolve the picture in space and in
  * intensity, this resolves it in **time**: a rolling shutter reads one row
  * after another, so a light that is modulated at twice the mains frequency
  * writes its own waveform down the frame, and a sum along each row is the
@@ -582,7 +703,7 @@ struct exynos_ispfe_stats_histogram {
  *
  * There is nothing to configure and so nothing here describes a configuration.
  * The block's register printer has exactly three fields -- an enable, a frame
- * id and this buffer's address -- so unlike the two grids there is no region of
+ * id and this buffer's address -- so unlike the grids there is no region of
  * interest, no channel selection and no weighting: a row is a row of the
  * picture the front end is processing, and the sum is over all of it.
  *
@@ -606,7 +727,7 @@ struct exynos_ispfe_stats_histogram {
  * pair sums to a few tens of millions in the metering domain, so the sign bit
  * is never in use.
  *
- * The first 64 bytes are the hardware's, in the same place the two grids keep
+ * The first 64 bytes are the hardware's, in the same place the grids keep
  * their own metadata area, and only @rows is decoded. They are not assumed to
  * have the grids' layout.
  */
@@ -615,6 +736,93 @@ struct exynos_ispfe_stats_flicker {
 	__u32 rows;
 	__u32 reserved1[6];
 	__s32 row_sum[EXYNOS_ISPFE_FLICKER_ROWS];
+};
+
+/*
+ * The largest map the motion metering block will write, which is the
+ * hardware's own bound rather than a picture size:
+ * `lyric::LmpMotionMeteringStatsOutput::Make` refuses more columns or rows
+ * than these, and refuses a buffer smaller than the 0x18040 bytes they need.
+ * The recipes program 128 x 96. Take the map in use from
+ * @exynos_ispfe_stats_motion.columns and @exynos_ispfe_stats_motion.rows.
+ */
+#define EXYNOS_ISPFE_MOTION_COLUMNS		256
+#define EXYNOS_ISPFE_MOTION_ROWS		192
+#define EXYNOS_ISPFE_MOTION_CELLS \
+	(EXYNOS_ISPFE_MOTION_COLUMNS * EXYNOS_ISPFE_MOTION_ROWS)
+
+/**
+ * struct exynos_ispfe_stats_motion - A luma map of the whole frame
+ *
+ * @reserved0: The hardware's own metadata area, undecoded
+ * @stride: The distance in **bytes** from one row of @luma to the next
+ * @columns: Cells per row the hardware wrote
+ * @rows: Rows of cells it wrote
+ * @reserved1: The rest of that metadata area, also undecoded
+ * @luma: The cells, row-major, at ``luma[row * (@stride / 2) + column]``,
+ *	each **centred** on its point of the metering grid
+ *
+ * This is the only one of the front end's measurements that is a *picture*.
+ * The grids reduce the frame to 64 x 48 per-colour sums and the histogram to
+ * one distribution; this reduces it to a small greyscale image -- 128 x 96
+ * as the recipes program it -- with no thresholds, no exclusions and one value
+ * per cell. So it is the cheapest thing here to compare against a raw frame,
+ * and the cheapest to compare against *itself* on the previous frame, which is
+ * what the vendor's name for it describes: a scene that moved changes this map
+ * where a scene that only changed brightness does not.
+ *
+ * **Index with @stride and not with %EXYNOS_ISPFE_MOTION_COLUMNS.** Unlike the
+ * grids, whose row stride is the hardware's fixed 64 regions however many
+ * it reports, this block packs its rows to the map it was configured for:
+ * `LmpMotionMeteringStatsOutput` expects ``ALIGN(columns * 2, 32)`` bytes and
+ * checks the hardware's own report against it, so at 128 columns the rows are
+ * 256 bytes apart rather than 512. A consumer that walks the array by its
+ * declared width reads the second half of every row as the first half of the
+ * next one, and gets a plausible picture rather than an error.
+ *
+ * **@stride, @columns and @rows together are what says a buffer holds a
+ * result.** The driver clears them before the frame is armed and the hardware
+ * writes them, so a frame nothing wrote reads zero -- and the driver publishes
+ * them only when every index the formula above can produce lands inside @luma,
+ * because a consumer indexes with numbers it is handed.
+ *
+ * **A cell is centred on its grid point rather than starting there**
+ * [HW 2026-08-27], which is the one thing about this result that is not
+ * obvious and the one that fails quietly. Cell *k* of a row is filtered about
+ * the pixel ``roi_start + cell_size * k``, so the first cell begins half a
+ * cell *before* the region of interest starts. Reducing a raw frame into cells
+ * that begin at the grid point instead fits this map at an R-squared of 0.905
+ * where centring them gives 0.996 -- a recognisable picture with everything
+ * half a cell out, rather than an error.
+ *
+ * What a cell holds is a **weighted luma of its neighbourhood, in the same
+ * domain the grids meter in** [HW 2026-08-27]. Against a raw frame of the same
+ * scene, applying the block's own filter -- the 25 signed coefficients in its
+ * payload, which are half of a symmetric 31-tap triangle summing to 1 << 10 --
+ * separably down both axes reaches an R-squared of 0.998556, against 0.995952
+ * for a plain mean of the same window; and the fit's intercept puts the black
+ * level at 62.4 counts a sample, where the grids and the per-row sums put it
+ * at 64.1. Letting the four colour weights float reaches 0.999954 and does not
+ * measure them: one scene's Bayer planes are nearly proportional, so what is
+ * determined is the weighted sum and not the split.
+ *
+ * It is metered **after** lens shading correction, with the two grids that
+ * are and not with :c:type:`exynos_ispfe_stats_lsc` [HW 2026-08-27]: under a
+ * shading table with twice the corner gain, the same fit falls from 0.9986 to
+ * 0.9533 exactly as the exposure grid's does.
+ *
+ * The first 64 bytes are the hardware's, in the same place the grids keep
+ * their own metadata area, and only the three fields above are decoded. They
+ * are not assumed to have the grids' layout, though the frame counter is in
+ * the same word: `GetMetadata` reads it at byte 0x14.
+ */
+struct exynos_ispfe_stats_motion {
+	__u32 reserved0[9];
+	__u32 stride;
+	__u16 columns;
+	__u16 rows;
+	__u32 reserved1[5];
+	__u16 luma[EXYNOS_ISPFE_MOTION_CELLS];
 };
 
 /**
@@ -631,6 +839,13 @@ struct exynos_ispfe_stats_flicker {
  * @histogram: The RGBY histogram, valid when %EXYNOS_ISPFE_STATS_HISTOGRAM is
  *	set
  * @flicker: The per-row sums, valid when %EXYNOS_ISPFE_STATS_FLICKER is set
+ * @lsc: The lens shading grid, valid when %EXYNOS_ISPFE_STATS_LSC is set
+ * @motion: The motion metering map, valid when %EXYNOS_ISPFE_STATS_MOTION is
+ *	set
+ * @histogram_roi1: The histogram of the second region of interest, valid when
+ *	%EXYNOS_ISPFE_STATS_HISTOGRAM_ROI1 is set
+ * @histogram_roi2: The histogram of the third, valid when
+ *	%EXYNOS_ISPFE_STATS_HISTOGRAM_ROI2 is set
  *
  * One buffer is one frame's statistics. Which frame is said twice, and neither
  * is the buffer's ``sequence``: the buffer's timestamp is that frame's end,
@@ -663,6 +878,15 @@ struct exynos_ispfe_stats_buffer {
 	struct exynos_ispfe_stats_ae ae;
 	struct exynos_ispfe_stats_histogram histogram;
 	struct exynos_ispfe_stats_flicker flicker;
+	struct exynos_ispfe_stats_lsc lsc;
+	struct exynos_ispfe_stats_motion motion;
+	/*
+	 * The three regions of interest are not an array, because @histogram
+	 * is where it has always been and a version's layout only ever grows
+	 * at the end.  They are one block's three results all the same.
+	 */
+	struct exynos_ispfe_stats_histogram histogram_roi1;
+	struct exynos_ispfe_stats_histogram histogram_roi2;
 };
 
 #endif /* __UAPI_EXYNOS_ISPFE_CONFIG_H */
