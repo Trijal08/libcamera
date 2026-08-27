@@ -174,7 +174,7 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 
 	for (unsigned int row = 0; row < awb.header.rows; row++) {
 		for (unsigned int col = 0; col < awb.header.columns; col++) {
-			const exynos_ispfe_stats_awb_region &region =
+			const exynos_ispfe_stats_rggb_region &region =
 				awb.regions[row * EXYNOS_ISPFE_STATS_COLUMNS + col];
 
 			if (!region.usable_count)
