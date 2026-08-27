@@ -37,6 +37,7 @@
 #include <vector>
 
 #include <linux/media-bus-format.h>
+#include <linux/media.h>
 #include <linux/videodev2.h>
 
 #include <libcamera/base/log.h>
@@ -174,6 +175,20 @@ public:
 	Size outputSize() const { return outputSize_; }
 
 	Size rawSize() const { return rawSize_; }
+
+	/*
+	 * Which of the receiver's pads this camera arrives on and which one it
+	 * leaves by. Discovered rather than assumed: the receiver carries a
+	 * sink pad per camera, so the source's index depends on how many the
+	 * device tree describes.
+	 */
+	unsigned int sinkPad_ = 0;
+	unsigned int sourcePad_ = 0;
+	MediaLink *sinkLink_ = nullptr;
+	MediaEntity *receiverEntity_ = nullptr;
+
+	/* Make this camera the one the receiver is listening to. */
+	int selectCamera();
 
 	/*
 	 * The mosaic this camera's sensor delivers, discovered at match: the
@@ -322,6 +337,40 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 	if (!receiver_ || receiver_->open())
 		return -ENODEV;
 
+	receiverEntity_ = media_->getEntityByName(kReceiverName);
+	if (!receiverEntity_)
+		return -ENODEV;
+
+	/*
+	 * The receiver has a sink pad per camera and one source pad after
+	 * them, so neither index is a constant. This camera's sink is the one
+	 * a link reaches from its own sensor.
+	 */
+	bool haveSink = false, haveSource = false;
+	for (MediaPad *pad : receiverEntity_->pads()) {
+		if (pad->flags() & MEDIA_PAD_FL_SOURCE) {
+			sourcePad_ = pad->index();
+			haveSource = true;
+			continue;
+		}
+
+		for (MediaLink *link : pad->links()) {
+			if (link->source()->entity() != sensorEntity)
+				continue;
+
+			sinkPad_ = pad->index();
+			sinkLink_ = link;
+			haveSink = true;
+		}
+	}
+
+	if (!haveSink || !haveSource) {
+		LOG(ExynosBECore, Error)
+			<< "No pad pair on " << kReceiverName << " for "
+			<< sensorEntity->name();
+		return -ENODEV;
+	}
+
 	input_ = V4L2Subdevice::fromEntityName(media_.get(), kInputName);
 	if (!input_ || input_->open())
 		return -ENODEV;
@@ -424,6 +473,39 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 		<< rawSize_ << " " << rawFormat_ << ", from " << sensor_->model();
 
 	return 0;
+}
+
+/*
+ * One camera feeds the receiver at a time, and the driver refuses a second
+ * enabled sink link rather than switching silently -- so the one in the way
+ * has to be dropped first, and only then is ours taken up.
+ *
+ * A single-camera graph has nothing to choose and its link is immutable, which
+ * the kernel reports by refusing any flag change; both loops skip those, so
+ * this is a no-op there rather than an error.
+ */
+int ExynosBECoreCameraData::selectCamera()
+{
+	for (MediaPad *pad : receiverEntity_->pads()) {
+		if (!(pad->flags() & MEDIA_PAD_FL_SINK))
+			continue;
+
+		for (MediaLink *link : pad->links()) {
+			if (link == sinkLink_ ||
+			    link->flags() & MEDIA_LNK_FL_IMMUTABLE ||
+			    !(link->flags() & MEDIA_LNK_FL_ENABLED))
+				continue;
+
+			int ret = link->setEnabled(false);
+			if (ret)
+				return ret;
+		}
+	}
+
+	if (sinkLink_->flags() & (MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED))
+		return 0;
+
+	return sinkLink_->setEnabled(true);
 }
 
 int ExynosBECoreCameraData::loadIPA()
@@ -855,6 +937,10 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 	 * link at STREAMON, and a subdev left at a stale format fails there
 	 * with nothing saying which one it was.
 	 */
+	ret = data->selectCamera();
+	if (ret)
+		return ret;
+
 	V4L2SubdeviceFormat sensorFormat = {};
 	sensorFormat.code = data->sensorCode();
 	sensorFormat.size = data->sensor_->resolution();
@@ -863,11 +949,11 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 	if (ret)
 		return ret;
 
-	ret = data->receiver_->setFormat(0, &sensorFormat);
+	ret = data->receiver_->setFormat(data->sinkPad_, &sensorFormat);
 	if (ret)
 		return ret;
 
-	ret = data->receiver_->setFormat(1, &sensorFormat);
+	ret = data->receiver_->setFormat(data->sourcePad_, &sensorFormat);
 	if (ret)
 		return ret;
 
@@ -1251,29 +1337,41 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
 	}
 
 	/*
-	 * One sensor: the front end has one CSI receiver instance per media
-	 * device and this SoC's other two cameras have no driver yet. A second
-	 * one would want a Camera each, which is a loop over this and a back
-	 * end that can be told which producer to take -- neither exists.
+	 * A Camera per sensor. They share one receiver and one back end, so
+	 * they are alternatives rather than siblings: configure() enables this
+	 * camera's sink link and drops the others, and the driver refuses a
+	 * second stream with -EBUSY if two are used at once.
+	 *
+	 * A sensor that cannot be set up is skipped rather than failing the
+	 * whole device -- one broken module should not cost the others.
 	 */
-	std::unique_ptr<ExynosBECoreCameraData> data =
-		std::make_unique<ExynosBECoreCameraData>(this, media);
+	unsigned int registered = 0;
 
-	if (data->init(sensors[0]))
-		return false;
+	for (MediaEntity *sensor : sensors) {
+		std::unique_ptr<ExynosBECoreCameraData> data =
+			std::make_unique<ExynosBECoreCameraData>(this, media);
 
-	if (data->loadIPA()) {
-		LOG(ExynosBECore, Error) << "No matching IPA found";
-		return false;
+		if (data->init(sensor)) {
+			LOG(ExynosBECore, Warning)
+				<< "Skipping " << sensor->name();
+			continue;
+		}
+
+		if (data->loadIPA()) {
+			LOG(ExynosBECore, Error)
+				<< "No matching IPA for " << sensor->name();
+			continue;
+		}
+
+		std::set<Stream *> streams{ &data->stream_, &data->rawStream_ };
+		const std::string id = data->sensor_->id();
+		std::shared_ptr<Camera> camera =
+			Camera::create(std::move(data), id, streams);
+		registerCamera(std::move(camera));
+		registered++;
 	}
 
-	std::set<Stream *> streams{ &data->stream_, &data->rawStream_ };
-	const std::string id = data->sensor_->id();
-	std::shared_ptr<Camera> camera =
-		Camera::create(std::move(data), id, streams);
-	registerCamera(std::move(camera));
-
-	return true;
+	return registered > 0;
 }
 
 REGISTER_PIPELINE_HANDLER(PipelineHandlerExynosBECore, "exynos-becore")
