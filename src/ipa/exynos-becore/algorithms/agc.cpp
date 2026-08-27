@@ -265,6 +265,28 @@ void Agc::buildWeights(unsigned int rows, unsigned int columns) const
  * zero -- and each is a sum over the samples that were neither dark nor
  * saturated, which is what the metering thresholds decide.
  *
+ * **The excluded samples have to be put back**, and this is the whole
+ * difficulty of reading this grid. The hardware does not clamp a sample it
+ * excludes, it drops it from both the sum and the count -- so a region whose
+ * every sample is above the saturation threshold reports a sum of zero over a
+ * count of zero, which is indistinguishable from black unless the counts
+ * beside it are read. Reading it as black is a runaway: the brighter the scene
+ * the more regions vanish, the lower the estimate, the more exposure the loop
+ * asks for, and it locks at the sensor's ceiling and cannot come back. That is
+ * measured, not hypothetical -- pointed at a window this loop sat at 3198
+ * lines and 16x reporting a relative luminance of 0.036 on a frame that was
+ * 99.8% clipped white, and 2,949 of the grid's 3,072 regions had no usable
+ * sample in them.
+ *
+ * So an excluded sample is counted at the bound that excluded it: a saturated
+ * one at full scale, a dark one at zero. Both are the least this grid can say
+ * about it -- a saturated sample is *at least* full scale, and with the white
+ * balance gains applied ahead of the metering it can be several times that --
+ * so the estimate stays a lower bound on the truth, which is the direction an
+ * exposure loop can converge from. Full scale rather than the threshold
+ * itself because that is where estimateLuminance() clamps anyway, and the two
+ * are 40 counts apart.
+ *
  * Returns false when the grid describes nothing, which is not the same as a
  * black frame: a black frame has means near zero and a count.
  */
@@ -280,6 +302,7 @@ bool Agc::meter(const exynos_ispfe_stats_ae &ae)
 
 	buildWeights(rows, columns);
 	means_.assign(static_cast<size_t>(rows) * columns, 0.0);
+	metered_.assign(static_cast<size_t>(rows) * columns, false);
 
 	/* Rec.601 over the four Bayer sites, the two greens averaged. */
 	static constexpr double kWeights[4] = {
@@ -296,19 +319,31 @@ bool Agc::meter(const exynos_ispfe_stats_ae &ae)
 			double weight = 0.0;
 
 			for (unsigned int c = 0; c < 4; c++) {
-				if (!region.usable_count[c])
+				uint32_t counted = region.usable_count[c] +
+						   region.saturated_count[c] +
+						   region.dark_count[c];
+				if (!counted)
 					continue;
 
-				luma += kWeights[c] *
-					static_cast<double>(region.sum[c]) /
-					region.usable_count[c];
+				double sum = region.sum[c] +
+					     region.saturated_count[c] * fullScale_;
+
+				luma += kWeights[c] * sum / counted;
 				weight += kWeights[c];
-				population += region.usable_count[c];
+				population += counted;
 			}
 
-			if (weight > 0.0)
+			/*
+			 * A region nothing counted is left out of the weighted
+			 * mean rather than read as zero, for the reason above:
+			 * "no measurement" and "black" are different answers
+			 * and only one of them belongs in an average.
+			 */
+			if (weight > 0.0) {
 				means_[static_cast<size_t>(row) * columns + col] =
 					luma / weight;
+				metered_[static_cast<size_t>(row) * columns + col] = true;
+			}
 		}
 	}
 
@@ -343,6 +378,9 @@ double Agc::estimateLuminance(const double gain) const
 	double weight = 0.0;
 
 	for (const auto &[i, mean] : utils::enumerate(means_)) {
+		if (!metered_[i])
+			continue;
+
 		sum += std::min(mean * gain, fullScale_) * weights_[i];
 		weight += weights_[i];
 	}
