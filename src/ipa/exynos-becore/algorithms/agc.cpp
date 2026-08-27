@@ -82,7 +82,18 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 	mode_ = tuningData["meteringMode"].get<int32_t>(controls::MeteringMatrix);
 	context.ctrlMap[&controls::AeMeteringMode] =
 		ControlInfo(controls::AeMeteringModeValues, mode_);
+	/*
+	 * `AeEnable` is libcamera's shorthand for the two controls below and
+	 * they take precedence over it in the same request, so all three are
+	 * advertised and queueRequest() applies them in that order.
+	 */
 	context.ctrlMap[&controls::AeEnable] = ControlInfo(false, true, true);
+	context.ctrlMap[&controls::ExposureTimeMode] =
+		ControlInfo(controls::ExposureTimeModeValues,
+			    controls::ExposureTimeModeAuto);
+	context.ctrlMap[&controls::AnalogueGainMode] =
+		ControlInfo(controls::AnalogueGainModeValues,
+			    controls::AnalogueGainModeAuto);
 
 	flickerMode_ = tuningData["flickerMode"].get<int32_t>(controls::FlickerOff);
 	flickerPeriod_ = tuningData["flickerPeriod"].get<uint32_t>(kDefaultFlickerPeriod)
@@ -141,6 +152,8 @@ int Agc::configure(IPAContext &context,
 	state.agc.exposureMode = exposureModeHelpers().begin()->first;
 	state.agc.flickerMode = flickerMode_;
 	state.agc.flickerPeriod = flickerPeriod_;
+	state.agc.autoExposure = true;
+	state.agc.autoGain = true;
 
 	registerControls(context);
 
@@ -391,7 +404,7 @@ double Agc::estimateLuminance(const double gain) const
 	return sum / weight / fullScale_;
 }
 
-void Agc::queueRequest([[maybe_unused]] IPAContext &context,
+void Agc::queueRequest(IPAContext &context,
 		       [[maybe_unused]] const uint32_t frame,
 		       IPAFrameContext &frameContext,
 		       const ControlList &controls)
@@ -471,11 +484,72 @@ void Agc::queueRequest([[maybe_unused]] IPAContext &context,
 				<< state.agc.flickerMode;
 	}
 
+	/*
+	 * Which of the two axes this frame decides for itself.
+	 *
+	 * `AeEnable` first and the two mode controls after it, because
+	 * libcamera defines `AeEnable` as the shorthand that sets both and says
+	 * the specific controls win where a request carries both.
+	 */
+	const auto &aeEnable = controls.get(controls::AeEnable);
+	if (aeEnable) {
+		state.agc.autoExposure = *aeEnable;
+		state.agc.autoGain = *aeEnable;
+	}
+
+	const auto &exposureTimeMode = controls.get(controls::ExposureTimeMode);
+	if (exposureTimeMode)
+		state.agc.autoExposure =
+			*exposureTimeMode == controls::ExposureTimeModeAuto;
+
+	const auto &analogueGainMode = controls.get(controls::AnalogueGainMode);
+	if (analogueGainMode)
+		state.agc.autoGain =
+			*analogueGainMode == controls::AnalogueGainModeAuto;
+
+	/*
+	 * A pinned axis is written straight into the state the sensor is driven
+	 * from, because that is what the loop would otherwise have written and
+	 * the sensor does not care which decided it.  Both are clamped to the
+	 * sensor's own limits rather than to the control's advertised range:
+	 * the range is recomputed on a mode change and a request in flight
+	 * across one would otherwise pin the sensor outside what it accepts.
+	 *
+	 * A request that turns an axis manual without saying to what keeps
+	 * whatever it was, which is the last value the loop chose -- so the
+	 * picture does not jump at the moment control changes hands.
+	 */
+	if (!state.agc.autoExposure) {
+		const auto &exposureTime = controls.get(controls::ExposureTime);
+
+		if (exposureTime) {
+			double lines = *exposureTime * 1.0us /
+				       context.configuration.sensor.lineDuration;
+
+			state.agc.exposure = std::clamp<int32_t>(
+				std::lround(lines),
+				context.configuration.sensor.minExposure,
+				context.configuration.sensor.maxExposure);
+		}
+	}
+
+	if (!state.agc.autoGain) {
+		const auto &analogueGain = controls.get(controls::AnalogueGain);
+
+		if (analogueGain)
+			state.agc.gainCode = std::clamp<int32_t>(
+				context.camHelper->gainCode(*analogueGain),
+				context.configuration.sensor.minGainCode,
+				context.configuration.sensor.maxGainCode);
+	}
+
 	frameContext.agc.meteringMode = state.agc.meteringMode;
 	frameContext.agc.constraintMode = state.agc.constraintMode;
 	frameContext.agc.exposureMode = state.agc.exposureMode;
 	frameContext.agc.flickerMode = state.agc.flickerMode;
 	frameContext.agc.flickerPeriod = state.agc.flickerPeriod;
+	frameContext.agc.autoExposure = state.agc.autoExposure;
+	frameContext.agc.autoGain = state.agc.autoGain;
 }
 
 /*
@@ -580,6 +654,16 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		return;
 
 	/*
+	 * With both axes pinned there is nothing left for the search to decide,
+	 * and running it anyway would cost a histogram walk per frame to
+	 * produce a number nothing reads.  The luma above is still metered,
+	 * because that is a measurement of the frame rather than a decision
+	 * about it.
+	 */
+	if (!frameContext.agc.autoExposure && !frameContext.agc.autoGain)
+		return;
+
+	/*
 	 * The constraints' half of the answer. Only the bins the hardware was
 	 * configured for are populated -- the buffer's stride is twice that --
 	 * and the count matters rather than merely tidying: the constraint
@@ -639,15 +723,43 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	newExposureTime = flickerFloor(context, frameContext, newExposureTime,
 				       aGain);
 
-	context.activeState.agc.exposure = std::clamp<int32_t>(
-		std::lround(newExposureTime /
-			    context.configuration.sensor.lineDuration),
-		context.configuration.sensor.minExposure,
-		context.configuration.sensor.maxExposure);
-	context.activeState.agc.gainCode = std::clamp<int32_t>(
-		context.camHelper->gainCode(aGain),
-		context.configuration.sensor.minGainCode,
-		context.configuration.sensor.maxGainCode);
+	/*
+	 * **One axis pinned and the other free is not "take half the answer".**
+	 *
+	 * calculateNewEv() decides a *total* exposure and then divides it
+	 * between time and gain according to the exposure mode.  Keeping only
+	 * the free half of that division would leave the frame wrong by
+	 * whatever the division happened to put in the pinned one -- and the
+	 * whole point of pinning the time is usually to make the gain carry the
+	 * scene.  So the total is what the loop decided, and the free axis
+	 * carries all of it.
+	 *
+	 * Flicker avoidance trades time against gain at a constant product, so
+	 * it cannot disturb this: a pinned time simply discards the rounding it
+	 * asked for, which is right, because the request chose that time.
+	 */
+	utils::Duration wantedEv = newExposureTime * aGain;
+
+	if (!frameContext.agc.autoExposure) {
+		newExposureTime = context.configuration.sensor.lineDuration *
+				  context.activeState.agc.exposure;
+		aGain = wantedEv / newExposureTime;
+	} else if (!frameContext.agc.autoGain) {
+		aGain = context.camHelper->gain(context.activeState.agc.gainCode);
+		newExposureTime = wantedEv / aGain;
+	}
+
+	if (frameContext.agc.autoExposure)
+		context.activeState.agc.exposure = std::clamp<int32_t>(
+			std::lround(newExposureTime /
+				    context.configuration.sensor.lineDuration),
+			context.configuration.sensor.minExposure,
+			context.configuration.sensor.maxExposure);
+	if (frameContext.agc.autoGain)
+		context.activeState.agc.gainCode = std::clamp<int32_t>(
+			context.camHelper->gainCode(aGain),
+			context.configuration.sensor.minGainCode,
+			context.configuration.sensor.maxGainCode);
 
 	LOG(ExynosBECoreAgc, Debug)
 		<< "Luma " << luma << " over " << hist.bins() << " bins, metering "
@@ -659,6 +771,27 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		<< "), quantization " << qGain << " digital " << dGain
 		<< ", flicker " << frameContext.agc.flickerMode << " period "
 		<< frameContext.agc.flickerPeriod;
+}
+
+/*
+ * Which of the two axes decided this frame.
+ *
+ * `AeEnable` is deliberately not reported: libcamera declares it an input-only
+ * shorthand for the pair below, and reporting a single boolean for two axes
+ * that can disagree would be a worse answer than the two.
+ */
+void Agc::collectMetadata([[maybe_unused]] IPAContext &context,
+			  const IPAFrameContext &frameContext,
+			  ControlList &metadata)
+{
+	metadata.set(controls::ExposureTimeMode,
+		     frameContext.agc.autoExposure
+			     ? controls::ExposureTimeModeAuto
+			     : controls::ExposureTimeModeManual);
+	metadata.set(controls::AnalogueGainMode,
+		     frameContext.agc.autoGain
+			     ? controls::AnalogueGainModeAuto
+			     : controls::AnalogueGainModeManual);
 }
 
 REGISTER_IPA_ALGORITHM(Agc, "Agc")
