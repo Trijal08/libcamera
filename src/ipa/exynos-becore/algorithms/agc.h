@@ -68,7 +68,7 @@ private:
 				     double &analogueGain) const;
 
 	int32_t mode_ = controls::MeteringMatrix;
-	double fullScale_ = 16383.0;
+	double fullScale_ = 32727.0;
 	bool enabled_ = true;
 
 	/*
