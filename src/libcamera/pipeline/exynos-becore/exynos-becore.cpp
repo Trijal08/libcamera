@@ -521,12 +521,23 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 	 * DelayedControls exists to hold exactly that difference, and it is
 	 * indexed by the sequence the frame arrived with.
 	 *
-	 * `AnalogueGain` is **not** reported with it, and the reason is a build
-	 * one rather than a design one: the control carries a multiplier and
-	 * the sensor gives a register code, the conversion is the sensor's gain
-	 * law, and that lives in `libipa` -- which a pipeline handler has no
-	 * include path to.  The IPA has the law and knows only what it
-	 * requested, so neither side can state it truthfully today.
+	 * `AnalogueGain` is **not** reported with it, and the reason is sharper
+	 * than "the conversion lives in `libipa`" -- though it does, and a
+	 * pipeline handler has no include path to it.  The real difficulty is
+	 * that the two halves are held by different sides *at different
+	 * accuracies*.  Here is the frame's own gain code, exact, indexed by
+	 * the buffer's own sequence.  The IPA has the gain law, and it is told
+	 * a frame's controls too -- but by statsBufferReady(), which cannot say
+	 * which frame a statistics buffer belongs to and so hands over the
+	 * controls in force at the most recent frame start.  Reporting from
+	 * there would put a gain that is up to two frames stale beside an
+	 * exposure time that is exact, in one metadata list, and the two would
+	 * disagree exactly while the exposure was moving -- which is when
+	 * anyone would look.
+	 *
+	 * So it waits on one of two things: the front-end frame number reaching
+	 * the statistics buffer, which is an open item on the kernel side and
+	 * makes the IPA's pairing exact; or the gain law reaching this side.
 	 */
 	ControlList sensorControls = delayedCtrls_->get(buffer->metadata().sequence);
 	if (sensorControls.contains(V4L2_CID_EXPOSURE))
