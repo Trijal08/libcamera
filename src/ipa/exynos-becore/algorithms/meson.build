@@ -9,4 +9,5 @@ exynos_becore_ipa_algorithms = files([
     'lsc.cpp',
     'ltm.cpp',
     'metering.cpp',
+    'sharpen.cpp',
 ])
