@@ -35,13 +35,17 @@ algorithms:
   # time and how much is gain.  **One number decides a mode** -- the exposure
   # time it will not exceed while it still has gain in hand -- and the three
   # are the conventional shutter speeds either side of this readout's ceiling:
-  # 1/125 s, 1/60 s and 1/30 s.  The sensor's own maximum is 3,198 lines of
-  # 10.39 us, which is 33.2 ms, so the longest cap is the frame itself.
+  # 1/125 s, 1/60 s and 1/30 s.  Every camera here reads out at about 30 fps
+  # and none can expose for longer than its own frame -- 3,198 lines of
+  # 10.39 us on the IMX712s and 9,489 of 3.56 us on the main camera, 33.2 and
+  # 33.8 ms -- so the longest cap is the frame itself on all three.
   #
   # The gain column is that stage's *ceiling*, and it is the sensor's maximum
   # at every stage on purpose: it makes a mode a cap on time rather than a
   # blend, so within a mode gain is spent before time is lengthened again, and
-  # the caps after the first are only reached once 16x has run out.  That is
+  # the caps after the first are only reached once that maximum has run out.
+  # It is the one number in this file that is the *sensor's* rather than the
+  # front end's: 16x on the IMX712s and 64x on the main camera.  That is
   # what makes the modes strictly ordered -- on any scene the loop is not
   # pinned on, Short exposes for less time than Normal and Normal less than
   # Long -- which a ladder that interleaved the two axes would not be.
