@@ -381,6 +381,32 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
 				.hblankDelay = 2
 			},
 		} },
+		{ "s5kgn8", {
+			/*
+			 * 6.4 x 4.8 mm over the 4000x3000 readout this driver
+			 * runs, which the phone reports as the sensor's own
+			 * physical size and pixel array. The part is
+			 * quad-Bayer with 0.8 um photosites; 1.6 um is the
+			 * binned cell, which is what comes out.
+			 */
+			.unitCellSize = { 1600, 1600 },
+			.testPatternModes = {},
+			/*
+			 * Not measured on this part. Exposure and both gains
+			 * are written under one grouped-parameter hold and
+			 * take effect at the next frame boundary the sensor
+			 * latches, which is the same two-frame shape as every
+			 * other sensor here; the IMX712's was measured and is
+			 * two. Horizontal blanking is read-only, so its delay
+			 * is unobservable and never exercised.
+			 */
+			.sensorDelays = {
+				.exposureDelay = 2,
+				.gainDelay = 2,
+				.vblankDelay = 2,
+				.hblankDelay = 2
+			},
+		} },
 		{ "imx708", {
 			.unitCellSize = { 1400, 1400 },
 			.testPatternModes = {
