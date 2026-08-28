@@ -31,10 +31,6 @@ public:
 	void prepare(IPAContext &context, const uint32_t frame,
 		     IPAFrameContext &frameContext,
 		     ExynosBECoreParams *params) override;
-
-protected:
-	std::vector<double> position(IPAContext &context,
-				     IPAFrameContext &frameContext) override;
 };
 
 } /* namespace algorithms */

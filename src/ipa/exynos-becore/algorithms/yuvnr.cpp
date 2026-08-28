@@ -9,11 +9,14 @@
  * picture with no noise reduction in it at all -- which is honest and is not
  * what a photograph wants at any gain above unity.
  *
- * Three axes ship and two are live. `SCALER_RATIO` is the crop over the chain,
- * the same geometry the driver derives `BINNING` from, and it is fixed for a
- * configuration rather than per frame. `GAIN` is the frame's own analog gain.
- * `EXP_RATIO` is 1 on this single-exposure readout by the vendor's own
- * arithmetic and is collapsed in the tuning file.
+ * Which axes it is indexed by is the camera's, not the block's, and the tuning
+ * file names them: `SCALER_RATIO` over `GAIN` on the ultrawide, `GAIN` over
+ * `BV` on the front camera. `SCALER_RATIO` is the crop over the chain, the
+ * same geometry the driver derives `BINNING` from, and it is fixed for a
+ * configuration rather than per frame; `GAIN` is the frame's own analog gain;
+ * `BV` is the scene brightness in stops. `EXP_RATIO` ships on both and is 1 on
+ * this single-exposure readout by the vendor's own arithmetic, so the tuning
+ * file collapses it.
  *
  * **The block's slope tables are not sent**, because they are not tuning: the
  * hardware wants a slope and a shift per segment of each noise curve and the
@@ -30,22 +33,9 @@ namespace ipa::exynos_becore {
 
 namespace algorithms {
 
-namespace {
-
-constexpr const char *kAxes[] = { "scaler_ratio", "gain" };
-
-} /* namespace */
-
 Yuvnr::Yuvnr()
-	: TreeAlgorithm("Yuvnr", "EXYNOS_BECORE_YUVNR_OFF", kAxes, kYuvnrValues)
+	: TreeAlgorithm("Yuvnr", "EXYNOS_BECORE_YUVNR_OFF", kYuvnrValues)
 {
-}
-
-std::vector<double> Yuvnr::position(IPAContext &context,
-				    IPAFrameContext &frameContext)
-{
-	return { context.configuration.chain.scalerRatio,
-		 context.camHelper->gain(frameContext.sensor.gainCode) };
 }
 
 void Yuvnr::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,

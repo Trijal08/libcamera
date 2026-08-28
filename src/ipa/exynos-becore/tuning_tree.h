@@ -53,14 +53,26 @@ class TuningTree
 {
 public:
 	/*
-	 * `axes` is what the algorithm will pass to interpolate(), in order,
-	 * and the file has to name exactly those and in that order: an axis
-	 * silently read as another is a picture tuned for the wrong scene.
+	 * **The file names the axes, not the caller.**  Which scalars a block
+	 * is indexed by is a property of the tree the vendor tuned for that
+	 * camera rather than of the block: the ultrawide's noise reducer is
+	 * `scaler_ratio` over `gain` where the front camera's is `gain` over
+	 * `bv`, and both are the same block on the same hardware.
+	 *
+	 * `known` is therefore what the caller can put a *number* on, in any
+	 * order and not all of them; the tree reports back which of them it
+	 * actually uses, through keys(), and interpolate() takes one value per
+	 * key in that order.  An axis the caller cannot evaluate is refused
+	 * here rather than silently read as another, which would be a picture
+	 * tuned for the wrong scene.
 	 */
 	int parse(const char *what, const ValueNode &data,
-		  Span<const char *const> axes, size_t values);
+		  Span<const char *const> known, size_t values);
 
 	void interpolate(Span<const double> position, __s32 *out) const;
+
+	/* The axes this tree turned out to have, outermost first. */
+	const std::vector<std::string> &keys() const { return keys_; }
 
 	bool empty() const { return nodes_.empty(); }
 	size_t values() const { return values_; }
@@ -82,6 +94,7 @@ private:
 	Position locate(const Axis &axis, double value) const;
 
 	std::vector<Axis> axes_;
+	std::vector<std::string> keys_;
 	std::vector<std::vector<int32_t>> nodes_;
 	size_t values_ = 0;
 };

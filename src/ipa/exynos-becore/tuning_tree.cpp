@@ -30,28 +30,48 @@ int32_t toNearest(double value)
 } /* namespace */
 
 int TuningTree::parse(const char *what, const ValueNode &data,
-		      Span<const char *const> axes, size_t values)
+		      Span<const char *const> known, size_t values)
 {
 	values_ = values;
 	axes_.clear();
+	keys_.clear();
 	nodes_.clear();
 
 	const ValueNode &list = data["axes"];
-	if (list.size() != axes.size()) {
-		LOG(ExynosBECoreTuningTree, Error)
-			<< what << " names " << list.size() << " axes, expected "
-			<< axes.size();
+	if (!list.size()) {
+		LOG(ExynosBECoreTuningTree, Error) << what << " names no axes";
 		return -EINVAL;
 	}
 
 	unsigned int index = 0;
 	for (const auto &entry : list.asList()) {
-		const char *expected = axes[index++];
+		/*
+		 * One key, and it has to be one the caller can evaluate. A
+		 * mapping node with more than one key would leave which axis
+		 * this is to the parser's ordering, so it is refused.
+		 */
+		const char *expected = nullptr;
+		for (const char *candidate : known) {
+			if (!entry.contains(candidate))
+				continue;
+			if (expected) {
+				LOG(ExynosBECoreTuningTree, Error)
+					<< what << "'s axis " << index
+					<< " names both " << expected << " and "
+					<< candidate;
+				return -EINVAL;
+			}
+			expected = candidate;
+		}
+		index++;
 
-		if (!entry.contains(expected)) {
+		if (!expected) {
+			std::ostringstream names;
+			for (const char *candidate : known)
+				names << (names.tellp() ? ", " : "") << candidate;
 			LOG(ExynosBECoreTuningTree, Error)
 				<< what << "'s axis " << index - 1
-				<< " is not " << expected;
+				<< " is none of " << names.str();
 			return -EINVAL;
 		}
 
@@ -99,6 +119,7 @@ int TuningTree::parse(const char *what, const ValueNode &data,
 			return -EINVAL;
 		}
 
+		keys_.push_back(axis.key);
 		axes_.push_back(std::move(axis));
 	}
 

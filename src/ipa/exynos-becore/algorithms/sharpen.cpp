@@ -10,11 +10,16 @@
  * driver's default under it is the block's own bypass, which is visibly
  * softer.
  *
- * Its tree has two axes, GAIN over EXP_RATIO, and only the first is live: the
- * exposure ratio is the long exposure's total over the short one's, and on a
- * single-exposure readout the vendor's own code answers exactly 1. Ratio 1 is
- * the *strong* leaf, and at gain 1 this reproduces 136 of the block's 145
- * registers bit-identically against the vendor's own captured program.
+ * `EXP_RATIO` ships on its tree and is never live: the exposure ratio is the
+ * long exposure's total over the short one's, and on a single-exposure readout
+ * the vendor's own code answers exactly 1. Ratio 1 is the *strong* leaf, and
+ * at gain 1 this reproduces 136 of the block's 145 registers bit-identically
+ * against the vendor's own captured program.
+ *
+ * What is left is the camera's rather than the block's, so the tuning file
+ * names it: `GAIN` alone on the ultrawide, `GAIN` over `BV` on the front
+ * camera, whose vendor tree tunes its top gain node against scene brightness
+ * and leaves the rest of the range independent of it.
  *
  * The gain is the frame's own from its frame context, which is what this IPA
  * last asked the sensor for rather than what the sensor has since applied; the
@@ -33,22 +38,9 @@ namespace ipa::exynos_becore {
 
 namespace algorithms {
 
-namespace {
-
-constexpr const char *kAxes[] = { "gain" };
-
-} /* namespace */
-
 Sharpen::Sharpen()
-	: TreeAlgorithm("Sharpen", "EXYNOS_BECORE_SHARPEN_OFF", kAxes,
-			kSharpenValues)
+	: TreeAlgorithm("Sharpen", "EXYNOS_BECORE_SHARPEN_OFF", kSharpenValues)
 {
-}
-
-std::vector<double> Sharpen::position(IPAContext &context,
-				      IPAFrameContext &frameContext)
-{
-	return { context.camHelper->gain(frameContext.sensor.gainCode) };
 }
 
 /*
