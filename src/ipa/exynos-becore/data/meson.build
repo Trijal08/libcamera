@@ -2,6 +2,7 @@
 
 conf_files = files([
     'imx712.yaml',
+    'imx712_front.yaml',
     'uncalibrated.yaml',
 ])
 
