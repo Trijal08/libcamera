@@ -8,10 +8,12 @@
 #pragma once
 
 #include <stdlib.h>
+#include <string>
 #include <vector>
 
 #include <libcamera/base/log.h>
 
+#include "../brightness.h"
 #include "../tuning_tree.h"
 #include "algorithm.h"
 
@@ -28,15 +30,21 @@ namespace algorithms {
  * The vendor drives these four the same way -- a shipped tuning tree
  * interpolated per frame against a handful of scalars a 3A loop already has --
  * so they share the walk, the tuning-file parse, the size check against the
- * UAPI struct and the bring-up switch. What a subclass supplies is its axes,
- * the values it reads them from, and the two lines that reach for its block.
+ * UAPI struct and the bring-up switch. What a subclass supplies is the two
+ * lines that reach for its block.
+ *
+ * **Which axes a tree has is the camera's, not the block's.** The vendor tunes
+ * each camera separately and gives the same block different axes on different
+ * ones: this phone's noise reducer is `SCALER_RATIO` over `GAIN` on the
+ * ultrawide and `GAIN` over `BV` on the front camera. So the file names them
+ * and this puts a number on each, which is why every one of the three lives
+ * here rather than in a subclass.
  */
 class TreeAlgorithm : public Algorithm
 {
 public:
-	TreeAlgorithm(const char *name, const char *env,
-		      Span<const char *const> axes, size_t values)
-		: name_(name), axes_(axes), values_(values)
+	TreeAlgorithm(const char *name, const char *env, size_t values)
+		: name_(name), values_(values)
 	{
 		/* Every block here lives in the back end's buffer, and a raw
 		 * stream has none. */
@@ -53,7 +61,7 @@ public:
 	int init([[maybe_unused]] IPAContext &context,
 		 const ValueNode &tuningData) override
 	{
-		int ret = tree_.parse(name_, tuningData, axes_, values_);
+		int ret = tree_.parse(name_, tuningData, kAxes, values_);
 		if (ret)
 			return ret;
 
@@ -66,16 +74,44 @@ public:
 
 protected:
 	/* Where this frame sits on the tree, in the axes' own units. */
-	virtual std::vector<double> position(IPAContext &context,
-					     IPAFrameContext &frameContext) = 0;
+	std::vector<double> position(IPAContext &context,
+				     IPAFrameContext &frameContext) const
+	{
+		std::vector<double> out;
+		out.reserve(tree_.keys().size());
+		for (const std::string &key : tree_.keys())
+			out.push_back(axisValue(key, context, frameContext));
+		return out;
+	}
 
 	bool active() const { return enabled_ && !tree_.empty(); }
 
 	TuningTree tree_;
 
 private:
+	/*
+	 * Every scalar a shipped tree is indexed by, and where the loop
+	 * already has it. `EXP_RATIO` is not among them: it is 1 on this
+	 * single-exposure readout by the vendor's own arithmetic, and the
+	 * tuning file has already collapsed it.
+	 *
+	 * `bv` is in plain stops, which is the colour LUT's encoding of the
+	 * same quantity rather than the colour matrices' `(bv + 32) * 32`; the
+	 * trees' own nodes run -10 to 20, so it is the LUT's.
+	 */
+	static constexpr const char *kAxes[] = { "gain", "bv", "scaler_ratio" };
+
+	static double axisValue(const std::string &key, IPAContext &context,
+				IPAFrameContext &frameContext)
+	{
+		if (key == "gain")
+			return context.camHelper->gain(frameContext.sensor.gainCode);
+		if (key == "bv")
+			return brightnessValue(context, frameContext);
+		return context.configuration.chain.scalerRatio;
+	}
+
 	const char *name_;
-	Span<const char *const> axes_;
 	size_t values_;
 	bool enabled_ = true;
 };

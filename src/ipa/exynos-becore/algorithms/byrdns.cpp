@@ -11,9 +11,10 @@
  * under it, and this is the stage that was meant to have taken the noise out
  * first.
  *
- * Three axes ship and two are live: `BV`, the scene brightness in stops that
- * the colour matrices and the colour LUT are already indexed by, and `GAIN`.
- * `EXP_RATIO` is 1 on this readout and is collapsed in the tuning file.
+ * Three axes ship and two are live on both cameras that have a tuning file:
+ * `BV`, the scene brightness in stops that the colour matrices and the colour
+ * LUT are already indexed by, and `GAIN`. `EXP_RATIO` is 1 on this readout and
+ * is collapsed in the tuning file.
  *
  * **The white balance is not on that tree and is not sent.** Three of the
  * block's noise factors reach their registers multiplied by the frame's white
@@ -23,36 +24,15 @@
 
 #include "byrdns.h"
 
-#include "../brightness.h"
-
 namespace libcamera {
 
 namespace ipa::exynos_becore {
 
 namespace algorithms {
 
-namespace {
-
-constexpr const char *kAxes[] = { "bv", "gain" };
-
-} /* namespace */
-
 ByrDns::ByrDns()
-	: TreeAlgorithm("ByrDns", "EXYNOS_BECORE_BYRDNS_OFF", kAxes,
-			kByrDnsValues)
+	: TreeAlgorithm("ByrDns", "EXYNOS_BECORE_BYRDNS_OFF", kByrDnsValues)
 {
-}
-
-std::vector<double> ByrDns::position(IPAContext &context,
-				     IPAFrameContext &frameContext)
-{
-	/*
-	 * In plain stops, which is the colour LUT's encoding of the same
-	 * quantity rather than the colour matrices' `(bv + 32) * 32`. This
-	 * tree's own nodes run -10 to 20, so it is the LUT's.
-	 */
-	return { brightnessValue(context, frameContext),
-		 context.camHelper->gain(frameContext.sensor.gainCode) };
 }
 
 void ByrDns::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,

@@ -28,21 +28,9 @@ namespace ipa::exynos_becore {
 
 namespace algorithms {
 
-namespace {
-
-constexpr const char *kAxes[] = { "gain" };
-
-} /* namespace */
-
 Dmsc::Dmsc()
-	: TreeAlgorithm("Dmsc", "EXYNOS_BECORE_DMSC_OFF", kAxes, kDmscValues)
+	: TreeAlgorithm("Dmsc", "EXYNOS_BECORE_DMSC_OFF", kDmscValues)
 {
-}
-
-std::vector<double> Dmsc::position(IPAContext &context,
-				   IPAFrameContext &frameContext)
-{
-	return { context.camHelper->gain(frameContext.sensor.gainCode) };
 }
 
 void Dmsc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
