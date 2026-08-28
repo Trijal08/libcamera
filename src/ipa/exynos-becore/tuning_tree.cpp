@@ -43,25 +43,36 @@ int TuningTree::parse(const char *what, const ValueNode &data,
 		return -EINVAL;
 	}
 
+	if (list.size() > kMaxAxes) {
+		LOG(ExynosBECoreTuningTree, Error)
+			<< what << " names " << list.size()
+			<< " axes, more than the " << kMaxAxes
+			<< " a grid is walked with";
+		return -EINVAL;
+	}
+
 	unsigned int index = 0;
 	for (const auto &entry : list.asList()) {
 		/*
-		 * One key, and it has to be one the caller can evaluate. A
-		 * mapping node with more than one key would leave which axis
-		 * this is to the parser's ordering, so it is refused.
+		 * Exactly one key, and it has to be one the caller can put a
+		 * number on. A second key -- a known one, or a typo beside a
+		 * known one -- would leave which axis this is to the parser,
+		 * and an axis silently read as another is a picture tuned for
+		 * the wrong scene.
 		 */
+		if (entry.size() != 1) {
+			LOG(ExynosBECoreTuningTree, Error)
+				<< what << "'s axis " << index << " names "
+				<< entry.size() << " things, not one";
+			return -EINVAL;
+		}
+
 		const char *expected = nullptr;
 		for (const char *candidate : known) {
-			if (!entry.contains(candidate))
-				continue;
-			if (expected) {
-				LOG(ExynosBECoreTuningTree, Error)
-					<< what << "'s axis " << index
-					<< " names both " << expected << " and "
-					<< candidate;
-				return -EINVAL;
+			if (entry.contains(candidate)) {
+				expected = candidate;
+				break;
 			}
-			expected = candidate;
 		}
 		index++;
 
@@ -72,6 +83,17 @@ int TuningTree::parse(const char *what, const ValueNode &data,
 			LOG(ExynosBECoreTuningTree, Error)
 				<< what << "'s axis " << index - 1
 				<< " is none of " << names.str();
+			return -EINVAL;
+		}
+
+		/*
+		 * And each of them once. A repeated name is a two-dimensional
+		 * walk over one value, which is not a failure anything else
+		 * here would notice.
+		 */
+		if (std::find(keys_.begin(), keys_.end(), expected) != keys_.end()) {
+			LOG(ExynosBECoreTuningTree, Error)
+				<< what << " names " << expected << " twice";
 			return -EINVAL;
 		}
 
