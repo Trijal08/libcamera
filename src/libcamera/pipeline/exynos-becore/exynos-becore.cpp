@@ -78,6 +78,23 @@ LOG_DEFINE_CATEGORY(ExynosBECore)
 
 namespace {
 
+/*
+ * How many requests the core may have in flight with this handler, and
+ * therefore how many parameters buffers each of the two metadata nodes needs:
+ * queueRequestDevice() takes one of each and holds it until the driver
+ * completes them, so the two numbers are the same number and are written once.
+ *
+ * PipelineHandler's default is 32, which this used to take while allocating a
+ * stream's bufferCount -- four -- parameters buffers. That mismatch is
+ * invisible in a steady preview, where the application's own buffer recycling
+ * keeps the requests in flight down to the buffer count, and it is fatal the
+ * moment anything holds a frame back: the fifth request in flight is refused
+ * -ENOBUFS, its image buffer never returns to circulation, and the stream
+ * starves with the last frame still on screen. Every handler with a per-request
+ * resource sets this -- mali-c55, rkisp1 and simple all do.
+ */
+static constexpr unsigned int kMaxQueuedRequests = 8;
+
 /* The processed path's default raster; see generateConfiguration(). */
 constexpr Size kDefaultOutputSize{ 4000, 3000 };
 
@@ -166,6 +183,7 @@ public:
 	{
 		availableFrontParams_.push_back(buffer);
 	}
+	void releaseFrame(Request *request);
 	void metadataReady(unsigned int frame, const ControlList &metadata);
 	void paramsComputed(unsigned int frame, unsigned int bytesused,
 			    unsigned int frontEndBytesused);
@@ -304,7 +322,7 @@ class PipelineHandlerExynosBECore : public PipelineHandler
 {
 public:
 	PipelineHandlerExynosBECore(CameraManager *manager)
-		: PipelineHandler(manager)
+		: PipelineHandler(manager, kMaxQueuedRequests)
 	{
 	}
 
@@ -601,6 +619,27 @@ void ExynosBECoreCameraData::updateControls()
  * it estimated -- and not what the sensor was doing, which this file reports
  * itself from its own DelayedControls when the image arrives.
  */
+/*
+ * Drop a frame's bookkeeping and give back whatever of it this handler still
+ * holds. Only the parameters buffers a paramsComputed() never reached are
+ * still ours; it nulls them as it hands them on.
+ */
+void ExynosBECoreCameraData::releaseFrame(Request *request)
+{
+	for (auto it = frames_.begin(); it != frames_.end(); ++it) {
+		if (it->second.request != request)
+			continue;
+
+		if (it->second.params)
+			availableParams_.push_back(it->second.params);
+		if (it->second.frontParams)
+			availableFrontParams_.push_back(it->second.frontParams);
+
+		frames_.erase(it);
+		return;
+	}
+}
+
 void ExynosBECoreCameraData::metadataReady(unsigned int frame,
 					   const ControlList &metadata)
 {
@@ -630,13 +669,19 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 	info.frontParams->_d()->metadata().planes()[0].bytesused =
 		frontEndBytesused;
 
+	/*
+	 * Either way the frame stops holding them: queued, they come back
+	 * through the driver's completion, and refused, they go back here. So
+	 * a non-null pointer in a FrameInfo means exactly "still ours", which
+	 * is what releaseFrame() needs to know.
+	 */
 	int ret = params_->queueBuffer(info.params);
 	if (ret) {
 		LOG(ExynosBECore, Error)
 			<< "Cannot queue the parameters buffer: " << ret;
 		availableParams_.push_back(info.params);
-		info.params = nullptr;
 	}
+	info.params = nullptr;
 
 	ret = frontParams_->queueBuffer(info.frontParams);
 	if (ret) {
@@ -644,8 +689,8 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 			<< "Cannot queue the front end's parameters buffer: "
 			<< ret;
 		availableFrontParams_.push_back(info.frontParams);
-		info.frontParams = nullptr;
 	}
+	info.frontParams = nullptr;
 
 	ret = activeDevice()->queueBuffer(info.image);
 	if (ret)
@@ -715,6 +760,14 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 
 	/* A cancelled buffer takes the whole request with it. */
 	if (buffer->metadata().status == FrameMetadata::FrameCancelled) {
+		/*
+		 * And its parameters buffers, which nothing else will return:
+		 * a frame cancelled before the IPA answered never reached
+		 * paramsComputed(), so they were never queued and no driver
+		 * completion is coming for them.
+		 */
+		releaseFrame(request);
+
 		for (const auto &[stream, b] : request->buffers()) {
 			b->_d()->cancel();
 			pipe->completeBuffer(request, b);
@@ -1124,7 +1177,14 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 	 * for it, so there is nothing for an IPA to program.
 	 */
 	if (!data->rawActive_) {
-		ret = data->allocateParamsBuffers(count);
+		/*
+		 * Sized by the request cap rather than by the stream's buffer
+		 * count: what consumes one is a request in flight, and the
+		 * application chooses its own buffer count -- it imports its
+		 * own dma-bufs and may have more of them than this handler
+		 * ever offered.
+		 */
+		ret = data->allocateParamsBuffers(kMaxQueuedRequests);
 		if (ret) {
 			dev->releaseBuffers();
 			return ret;
