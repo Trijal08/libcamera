@@ -979,6 +979,32 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperOv13858, "ov13858")
 
+class CameraSensorHelperS5kgn8 : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperS5kgn8()
+	{
+		/*
+		 * Three sources agree on the gain law and none of them is a
+		 * measurement on this part: the sensor's own mode list writes
+		 * a CCS analogue_gain_code_max of 2048, Android reports the
+		 * camera's maximum analogue sensitivity as 64x, and s5kjn1,
+		 * the other Samsung part with a mainline driver, divides its
+		 * code by the same 32.
+		 *
+		 * The black level is the vendor's own, from this module's
+		 * calibration: 64.0178 to 64.0204 in 10-bit units across the
+		 * four channels at unity gain, flat enough that a scalar loses
+		 * nothing. That is the same 64.02 the IMX712s are given, and
+		 * the front end's own program agrees -- it subtracts 2049 in
+		 * the units where 32768 is one, against the ultrawide's 2048.
+		 */
+		blackLevel_ = 4097;
+		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("s5kgn8", CameraSensorHelperS5kgn8)
+
 class CameraSensorHelperVd55g1 : public CameraSensorHelper
 {
 public:
