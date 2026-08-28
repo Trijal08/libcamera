@@ -1330,9 +1330,9 @@ int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 		 * path that took them and neither queued nor returned them.
 		 */
 		LOG(ExynosBECore, Error)
-			<< "No parameters buffer is free: back "
+			<< "No parameters buffer is free: becore "
 			<< data->availableParams_.size() << "/"
-			<< data->paramsBuffers_.size() << ", front "
+			<< data->paramsBuffers_.size() << ", ispfe "
 			<< data->availableFrontParams_.size() << "/"
 			<< data->frontParamsBuffers_.size() << ", "
 			<< data->frames_.size() << " frames in flight, cap "
