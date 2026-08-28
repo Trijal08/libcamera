@@ -108,7 +108,18 @@ private:
 			return context.camHelper->gain(frameContext.sensor.gainCode);
 		if (key == "bv")
 			return brightnessValue(context, frameContext);
-		return context.configuration.chain.scalerRatio;
+		if (key == "scaler_ratio")
+			return context.configuration.chain.scalerRatio;
+
+		/*
+		 * parse() only accepts kAxes, so this is unreachable -- and it
+		 * is here rather than as a fallback because the fallback is
+		 * what would silently read a fourth axis as the scaler ratio
+		 * the day somebody adds one to the list above.
+		 */
+		LOG(ExynosBECoreTuningTree, Error)
+			<< "no value for tuning axis " << key;
+		return 0.0;
 	}
 
 	const char *name_;

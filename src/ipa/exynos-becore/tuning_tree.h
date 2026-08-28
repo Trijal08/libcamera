@@ -74,6 +74,13 @@ public:
 	/* The axes this tree turned out to have, outermost first. */
 	const std::vector<std::string> &keys() const { return keys_; }
 
+	/*
+	 * More than a handful is a file that has gone wrong rather than a
+	 * camera nobody expected: the walk visits 2^n corners, and the widest
+	 * tree any of these three cameras ships has two axes.
+	 */
+	static constexpr size_t kMaxAxes = 4;
+
 	bool empty() const { return nodes_.empty(); }
 	size_t values() const { return values_; }
 	std::string describe() const;
