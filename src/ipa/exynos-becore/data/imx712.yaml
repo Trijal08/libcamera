@@ -3318,7 +3318,7 @@ algorithms:
           16384
         ]
 
-  # The demosaic's tuning, as a grid over analog gain.
+  # The demosaic's tuning, as a grid the IPA walks per frame.
   #
   # From
   # research/data/camera-apex-config/camera/tegu_rear_leshenuw_wide.binarypb,
@@ -3333,6 +3333,11 @@ algorithms:
   # restores the directional weights, the high-pass and the edge
   # desaturation the vendor tunes, which is detail a plain interpolation
   # cannot recover and nothing downstream can put back.
+  #
+  # **Which axes the tree has is this camera's, not this block's**, and
+  # they are named under `axes:` below.  Both cameras that have a tuning
+  # file are indexed by `GAIN` alone here, at a different number of nodes
+  # each, and neither the block nor this file requires that they agree.
   #
   # The block's two switches are among the values and are the same in
   # every leaf, because neither is a thing the interpolator touches.
@@ -3384,7 +3389,7 @@ algorithms:
                1023,     256,     410,    1024
           ]
 
-  # The sharpener's tuning, as a grid over analog gain.
+  # The sharpener's tuning, as a grid the IPA walks per frame.
   #
   # From
   # research/data/camera-apex-config/camera/tegu_rear_leshenuw_wide.binarypb,
@@ -3395,12 +3400,16 @@ algorithms:
   # driver's default under it is the block's own bypass, which is visibly
   # softer.
   #
-  # **The shipped tree has two axes and only one of them is live**:
-  # `GAIN` over `EXP_RATIO`, and the exposure ratio is 1 on this
-  # single-exposure readout by the vendor's own arithmetic.  Ratio 1 is
-  # the *strong* leaf: at gain 1 its sharpening power gains are about
-  # double the exp=12..20 leaf's, and the vendor's own captured programs
-  # mostly sit around ratio 5-7.
+  # **Which axes the tree has is this camera's, not this block's.**  They
+  # are named under `axes:` below and they are not the same on every
+  # camera in this phone -- the ultrawide's tree is `GAIN` alone and the
+  # front camera's grows a `BV` level under its top gain node.
+  #
+  # `EXP_RATIO` is never among them.  The exposure ratio is 1 on this
+  # single-exposure readout by the vendor's own arithmetic, so it is
+  # collapsed to its first node.  Ratio 1 is the *strong* leaf: at gain 1
+  # its sharpening power gains are about double the exp=12..20 leaf's,
+  # and the vendor's own captured programs mostly sit around ratio 5-7.
   #
   # Twenty-four of the values are `static_param` -- the block's enables,
   # which the interpolator never touches -- so they are identical in
@@ -3547,7 +3556,7 @@ algorithms:
                 256,       0
           ]
 
-  # The noise reducer's tuning, as a grid over the scaler ratio and gain.
+  # The noise reducer's tuning, as a grid the IPA walks per frame.
   #
   # From
   # research/data/camera-apex-config/camera/tegu_rear_leshenuw_wide.binarypb,
@@ -3556,11 +3565,16 @@ algorithms:
   # it, and the driver's default under it is the block's own nothing --
   # a working picture with no noise reduction in it at all.
   #
-  # **Three axes ship and two of them are live.**  `SCALER_RATIO` is the
-  # crop over the chain, the same geometry the driver derives `BINNING`
-  # from; `GAIN` is the frame's analog gain; and `EXP_RATIO` is 1 on this
-  # single-exposure readout by the vendor's own arithmetic, so it is
-  # collapsed to its first node.
+  # **Which axes the tree has is this camera's, not this block's.**  They
+  # are named under `axes:` below, and this is the block where the two
+  # cameras differ most: the ultrawide's tree is `SCALER_RATIO` over
+  # `GAIN` where the front camera's is `GAIN` over `BV`.
+  #
+  # `SCALER_RATIO` is the crop over the chain, the same geometry the
+  # driver derives `BINNING` from; `GAIN` is the frame's analog gain;
+  # `BV` is the scene brightness in stops.  `EXP_RATIO` ships on both and
+  # is never live -- it is 1 on this single-exposure readout by the
+  # vendor's own arithmetic -- so it is collapsed to its first node.
   #
   # Twenty-six of the values are `static_param`, including two whole
   # arrays -- the noise curve's domain and the luma gain's -- so they are
@@ -3984,7 +3998,7 @@ algorithms:
                   0,       0
           ]
 
-  # The Bayer denoiser's tuning, as a grid over scene brightness and gain.
+  # The Bayer denoiser's tuning, as a grid the IPA walks per frame.
   #
   # From
   # research/data/camera-apex-config/camera/tegu_rear_leshenuw_wide.binarypb,
@@ -3993,11 +4007,14 @@ algorithms:
   # under it is the block bypassed -- so nothing has been denoising the
   # Bayer data at all.
   #
-  # **Three axes ship and two of them are live.**  `BV` is the scene
-  # brightness in stops, the same quantity the colour matrices and the
-  # colour LUT are indexed by; `GAIN` is the frame's analog gain; and
-  # `EXP_RATIO` is 1 on this single-exposure readout by the vendor's own
-  # arithmetic, so it is collapsed to its first node.
+  # **Which axes the tree has is this camera's, not this block's**, and
+  # they are named under `axes:` below -- both cameras that have a tuning
+  # file happen to agree here, and neither the block nor this file
+  # requires it.  `BV` is the scene brightness in stops, the same quantity
+  # the colour matrices and the colour LUT are indexed by; `GAIN` is the
+  # frame's analog gain; and `EXP_RATIO` is 1 on this single-exposure
+  # readout by the vendor's own arithmetic, so it is collapsed to its
+  # first node.
   #
   # **The white balance is not on that tree and is not here.**  Three of
   # the block's noise factors reach their registers multiplied by the
