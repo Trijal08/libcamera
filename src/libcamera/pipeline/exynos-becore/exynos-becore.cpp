@@ -660,8 +660,17 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 					    unsigned int frontEndBytesused)
 {
 	auto it = frames_.find(frame);
-	if (it == frames_.end())
+	if (it == frames_.end()) {
+		/*
+		 * The frame went away between fillParams() and this answer.
+		 * Whoever removed it owns its buffers, so this is only a leak
+		 * if nobody did -- worth seeing rather than swallowing.
+		 */
+		LOG(ExynosBECore, Warning)
+			<< "Parameters for frame " << frame
+			<< " arrived after it went away";
 		return;
+	}
 
 	FrameInfo &info = it->second;
 
@@ -780,9 +789,13 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 	request->_d()->metadata().set(controls::SensorTimestamp,
 				buffer->metadata().timestamp);
 
+	bool tracked = false;
+
 	for (auto it = frames_.begin(); it != frames_.end(); ++it) {
 		if (it->second.request != request)
 			continue;
+
+		tracked = true;
 
 		/*
 		 * How far this node's numbering runs ahead of the requests,
@@ -812,9 +825,29 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 			statsFrameByTimestamp_.erase(stats);
 		}
 
+		/*
+		 * Nothing should still be held: paramsComputed() nulls both as
+		 * it hands them on, and it has run by now because it is what
+		 * queued this image buffer.  Returning them rather than
+		 * dropping them keeps that an assertion instead of a slow leak.
+		 */
+		if (it->second.params || it->second.frontParams)
+			LOG(ExynosBECore, Warning)
+				<< "Frame " << it->first
+				<< " completed still holding its parameters";
+		if (it->second.params)
+			availableParams_.push_back(it->second.params);
+		if (it->second.frontParams)
+			availableFrontParams_.push_back(it->second.frontParams);
+
 		frames_.erase(it);
 		break;
 	}
+
+	if (!tracked)
+		LOG(ExynosBECore, Warning)
+			<< "A buffer completed for a request this handler is"
+			   " not tracking";
 
 	pipe->completeBuffer(request, buffer);
 	pipe->completeRequest(request);
@@ -1286,7 +1319,24 @@ int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 
 	if (data->availableParams_.empty() ||
 	    data->availableFrontParams_.empty()) {
-		LOG(ExynosBECore, Error) << "No parameters buffer is free";
+		/*
+		 * Say how the pools got empty, because "none free" does not
+		 * distinguish the three ways it can happen and they want
+		 * different fixes.  `frames_` is what this handler thinks is in
+		 * flight: at kMaxQueuedRequests the core is simply keeping us
+		 * full and the pools are the wrong size; above it, requests are
+		 * completing without releasing, so the cap is not bounding what
+		 * holds a buffer; well below it, the buffers were lost by a
+		 * path that took them and neither queued nor returned them.
+		 */
+		LOG(ExynosBECore, Error)
+			<< "No parameters buffer is free: back "
+			<< data->availableParams_.size() << "/"
+			<< data->paramsBuffers_.size() << ", front "
+			<< data->availableFrontParams_.size() << "/"
+			<< data->frontParamsBuffers_.size() << ", "
+			<< data->frames_.size() << " frames in flight, cap "
+			<< kMaxQueuedRequests;
 		return -ENOBUFS;
 	}
 
