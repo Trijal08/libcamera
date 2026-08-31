@@ -24,16 +24,21 @@ public:
 	 * What this algorithm decided for a frame, as controls the application
 	 * can read back.
 	 *
-	 * `libipa`'s convention is to emit metadata from `process()`, and that
-	 * is wrong for this graph: the statistics buffers are **not paired with
-	 * requests here**. The front end's stats node counts its own buffers,
-	 * the frame each was metered from is named only inside the payload, and
-	 * nothing carries that number back to a request -- an open item on the
-	 * kernel side. So `process()` has no frame to attribute anything to.
+	 * `libipa`'s convention is to emit metadata from `process()`, and this
+	 * is the other half rather than a replacement for it. `process()` does
+	 * have a frame here -- a statistics buffer's sequence is the frame it
+	 * was metered from and the handler resolves which request that became
+	 * -- so a *measurement* is reported from there.
 	 *
-	 * Everything worth reporting is decided in `prepare()` instead, where
-	 * the frame *is* known, because it is what this IPA is about to apply
-	 * to that frame. This runs straight after it.
+	 * What cannot be is everything decided in `prepare()`: those values
+	 * apply to a frame that has not been captured yet, and the frame whose
+	 * statistics come back next is an older one. Reporting them from
+	 * `process()` would attribute this frame's decision to that frame. So
+	 * they are collected here, straight after `prepare()`, on the frame
+	 * they are about to be applied to.
+	 *
+	 * A frame whose statistics never arrive keeps this half and loses the
+	 * other, which is the right way round.
 	 */
 	virtual void collectMetadata([[maybe_unused]] IPAContext &context,
 				     [[maybe_unused]] const IPAFrameContext &frameContext,

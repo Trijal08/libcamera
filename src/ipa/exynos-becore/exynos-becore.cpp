@@ -23,14 +23,15 @@
  * because there are two parameters nodes on one media device. `Module::Params`
  * is a pair; an algorithm reaches for the end its block lives in.
  *
- * **The statistics are not paired with requests.** The front end's stats node
- * counts its own buffers, the frame each was metered from is named only inside
- * the payload, and nothing carries that number back to a request. So the frame
- * context `process()` is given is the most recently prepared one rather than
- * the one metered, and what that frame was actually taken at comes from the
- * handler's own DelayedControls. Metadata is therefore collected after
- * `prepare()`, where the frame is known, rather than from `process()` where it
- * is not.
+ * **A frame's statistics arrive long after its parameters were composed.**
+ * The two are paired -- a statistics buffer's sequence is the frame it was
+ * metered from, and the handler resolves which request that became before
+ * calling `processStats()` -- but they are different frames at any one moment:
+ * `prepare()` is composing a frame that has not been captured, while
+ * `process()` is metering one that was captured several frames ago. So each
+ * half of a request's metadata is reported from the side that knows it. What
+ * this IPA *decided* is collected after `prepare()`, and what the hardware
+ * *measured* is emitted from `process()`.
  */
 
 #include <algorithm>
@@ -412,8 +413,8 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 
 	/*
 	 * Collected here rather than in process(), because this is the frame
-	 * the values apply to and process() has no frame to attribute anything
-	 * to -- see the note at the top of this file.
+	 * the values apply to: process() is metering an older one -- see the
+	 * note at the top of this file.
 	 */
 	ControlList metadata(controls::controls);
 	for (const auto &a : algorithms()) {
