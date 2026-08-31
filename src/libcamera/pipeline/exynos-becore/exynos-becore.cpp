@@ -62,6 +62,7 @@
 #include <libcamera/stream.h>
 
 #include "libcamera/internal/camera.h"
+#include "libcamera/internal/camera_lens.h"
 #include "libcamera/internal/camera_sensor.h"
 #include "libcamera/internal/delayed_controls.h"
 #include "libcamera/internal/device_enumerator.h"
@@ -188,7 +189,8 @@ public:
 	void paramsComputed(unsigned int frame, unsigned int bytesused,
 			    unsigned int frontEndBytesused);
 	void statsBufferReady(FrameBuffer *buffer);
-	void setSensorControls(const ControlList &controls);
+	void setSensorControls(const ControlList &controls,
+			       const ControlList &lensControls);
 
 	/*
 	 * The one size the back end produces. The processed node reports its
@@ -581,8 +583,21 @@ int ExynosBECoreCameraData::loadIPA()
 	if (ret)
 		return ret;
 
+	/*
+	 * The focus actuator, if the sensor reports one: it reaches libcamera
+	 * as an ancillary entity behind the sensor, and the CameraSensor builds
+	 * a CameraLens for it. Only whether it exists goes over at init, so
+	 * that the IPA can decide whether to advertise autofocus; its controls
+	 * go over with each configuration instead.
+	 */
+	bool lensPresent = sensor_->focusLens();
+	if (!lensPresent)
+		LOG(ExynosBECore, Debug)
+			<< "No focus lens; this camera is fixed focus";
+
 	ret = ipa_->init(IPASettings{ tuningFile, sensor_->model() },
-			 sensorInfo, sensor_->controls(), &ipaControls_);
+			 sensorInfo, sensor_->controls(), lensPresent,
+			 &ipaControls_);
 	if (ret)
 		return ret;
 
@@ -755,11 +770,38 @@ void ExynosBECoreCameraData::statsBufferReady(FrameBuffer *buffer)
 	stats_->queueBuffer(buffer);
 }
 
-void ExynosBECoreCameraData::setSensorControls(const ControlList &controls)
+/*
+ * The two things the IPA drives directly, in one call because they are decided
+ * together and a frame is exposed and focused at once.
+ *
+ * The sensor's half goes through DelayedControls, which knows how many frames
+ * this sensor takes to apply a write. The lens does not: a focus write is an
+ * i2c transaction the actuator acts on immediately and there is nothing to
+ * queue it behind, so it goes straight to the subdev.
+ */
+void ExynosBECoreCameraData::setSensorControls(const ControlList &controls,
+					       const ControlList &lensControls)
 {
 	ControlList sensorControls = controls;
 
 	delayedCtrls_->push(sensorControls);
+
+	CameraLens *lens = sensor_->focusLens();
+	if (!lens || !lensControls.contains(V4L2_CID_FOCUS_ABSOLUTE))
+		return;
+
+	int32_t position = lensControls.get(V4L2_CID_FOCUS_ABSOLUTE).get<int32_t>();
+
+	/*
+	 * The actuator only answers while the module is powered, and the module
+	 * is powered by the sensor's own sequence -- so a write outside a
+	 * stream times out on this controller's fixed 100 ms rather than being
+	 * refused. Nothing here can be outside one: the IPA only decides a
+	 * position from a frame's statistics.
+	 */
+	if (lens->setFocusPosition(position))
+		LOG(ExynosBECore, Warning)
+			<< "The lens did not take position " << position;
 }
 
 void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
@@ -1133,6 +1175,18 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 			return ret;
 
 		ipaConfig.sensorControls = data->sensor_->controls();
+
+		/*
+		 * The actuator's controls, sent with every configuration and
+		 * never kept across one: configure() resets the control
+		 * serializer, and a map the IPA held from before that has
+		 * dangling ControlIds. Handing over the map rather than a range
+		 * is what lets the IPA build a ControlList the actuator will
+		 * accept.
+		 */
+		CameraLens *lens = data->sensor_->focusLens();
+		if (lens)
+			ipaConfig.lensControls = lens->controls();
 
 		/*
 		 * The crop the chain is taken from, asked of the driver rather

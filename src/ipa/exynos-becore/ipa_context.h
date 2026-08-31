@@ -9,6 +9,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <stdint.h>
 
 #include <linux/media/samsung/exynos-becore-config.h>
@@ -54,6 +55,24 @@ struct IPASessionConfiguration {
 		double aperture;
 		double baseIso;
 	} lens;
+
+	/*
+	 * The focus actuator's range, in the DAC codes its one control takes,
+	 * and whether there is one at all. Two of the three cameras on this
+	 * board are fixed focus and report no lens, so `available` is what
+	 * every focus decision is gated on -- there is nothing to drive and
+	 * nothing to advertise.
+	 *
+	 * These are codes and not dioptres. Converting them needs two known
+	 * subject distances measured on this module, and nothing has measured
+	 * them, so the units this IPA works in are the actuator's own.
+	 */
+	struct {
+		bool available;
+		int32_t minPosition;
+		int32_t maxPosition;
+		int32_t defPosition;
+	} af;
 
 	/*
 	 * The back end's geometry, and the one number of it a tuning tree is
@@ -123,6 +142,17 @@ struct IPAActiveState {
 	struct {
 		Matrix matrix;
 	} ccm;
+
+	/*
+	 * Where the focus lens is to be driven, in the actuator's own codes,
+	 * and unset until something has decided. Unset is not the same as the
+	 * default position: it means nothing has asked for the lens to be
+	 * anywhere, so nothing writes to it.
+	 *
+	 */
+	struct {
+		std::optional<int32_t> position;
+	} af;
 };
 
 /*
@@ -159,6 +189,7 @@ struct IPAFrameContext : public FrameContext {
 	struct {
 		Matrix matrix;
 	} ccm;
+
 };
 
 struct IPAContext {
@@ -186,6 +217,12 @@ struct IPAContext {
 	 * control ids and filled with V4L2 CIDs asserts on the first read.
 	 */
 	ControlInfoMap sensorControls;
+
+	/*
+	 * The focus actuator's, kept for the same reason and empty where the
+	 * camera has no lens.
+	 */
+	ControlInfoMap lensControls;
 
 	/* What the algorithms advertise to the application. */
 	ControlInfoMap::Map ctrlMap;

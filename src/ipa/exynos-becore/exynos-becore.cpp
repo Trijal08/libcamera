@@ -36,8 +36,10 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <stdint.h>
 #include <string.h>
+#include <string>
 #include <vector>
 
 #include <linux/media/samsung/exynos-becore-config.h>
@@ -90,6 +92,7 @@ public:
 	int init(const IPASettings &settings,
 		 const IPACameraSensorInfo &sensorInfo,
 		 const ControlInfoMap &sensorControls,
+		 bool lensPresent,
 		 ControlInfoMap *ipaControls) override;
 	int start() override;
 	void stop() override;
@@ -113,6 +116,7 @@ private:
 	void setControls();
 	int describeSensor(const IPACameraSensorInfo &info,
 			   const ControlInfoMap &controls);
+	void describeLens(const ControlInfoMap &controls);
 
 	std::map<unsigned int, MappedFrameBuffer> buffers_;
 
@@ -126,6 +130,9 @@ private:
 	int32_t sentExposure_ = 0;
 	int32_t sentGainCode_ = 0;
 	bool haveSent_ = false;
+
+	/* And to the lens, which is unset until a position has been decided. */
+	std::optional<int32_t> sentPosition_;
 };
 
 IPAExynosBECore::IPAExynosBECore()
@@ -198,9 +205,45 @@ int IPAExynosBECore::describeSensor(const IPACameraSensorInfo &info,
 	return 0;
 }
 
+/*
+ * The focus actuator's range, from the map this configuration carried.
+ *
+ * The map is kept as well as read, because a ControlList sent to the actuator
+ * has to be built over it -- and **it is kept only until the next
+ * configuration**: configure() resets the control serializer, which destroys
+ * the ControlIds behind every map received before it. This is called from
+ * configure() for that reason and no other.
+ *
+ * An empty map is a camera with no lens, and so is a lens whose subdev failed
+ * to initialise, because libcamera drops the CameraLens rather than keeping a
+ * broken one. Both leave autofocus unavailable, which is the state it refuses
+ * to run in.
+ */
+void IPAExynosBECore::describeLens(const ControlInfoMap &controls)
+{
+	IPASessionConfiguration &config = context_.configuration;
+
+	context_.lensControls = controls;
+
+	auto focus = controls.find(V4L2_CID_FOCUS_ABSOLUTE);
+	if (focus == controls.end()) {
+		if (config.af.available)
+			LOG(IPAExynosBECore, Warning)
+				<< "The lens has no focus control";
+		config.af.available = false;
+		return;
+	}
+
+	config.af.available = true;
+	config.af.minPosition = focus->second.min().get<int32_t>();
+	config.af.maxPosition = focus->second.max().get<int32_t>();
+	config.af.defPosition = focus->second.def().get<int32_t>();
+}
+
 int IPAExynosBECore::init(const IPASettings &settings,
 			  const IPACameraSensorInfo &sensorInfo,
 			  const ControlInfoMap &sensorControls,
+			  bool lensPresent,
 			  ControlInfoMap *ipaControls)
 {
 	/*
@@ -223,6 +266,15 @@ int IPAExynosBECore::init(const IPASettings &settings,
 	int sensor = describeSensor(sensorInfo, sensorControls);
 	if (sensor)
 		return sensor;
+
+	/*
+	 * Before the algorithms are constructed, because whether autofocus
+	 * exists at all decides what it registers and an application can list
+	 * a camera's controls before it configures anything. The range behind
+	 * it is a configuration's; see describeLens().
+	 */
+	context_.configuration.af = {};
+	context_.configuration.af.available = lensPresent;
 
 	if (settings.configurationFile.empty()) {
 		LOG(IPAExynosBECore, Warning)
@@ -271,6 +323,7 @@ int IPAExynosBECore::start()
 	context_.frameContexts.clear();
 	haveFrame_ = false;
 	haveSent_ = false;
+	sentPosition_.reset();
 
 	return 0;
 }
@@ -293,6 +346,8 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo,
 				    configInfo.sensorControls);
 	if (sensor)
 		return sensor;
+
+	describeLens(configInfo.lensControls);
 
 	/*
 	 * The back end's geometry, and the ratio one tuning tree is keyed on.
@@ -320,7 +375,12 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo,
 		<< ", line " << config.sensor.lineDuration.get<std::micro>()
 		<< " us; chain " << configInfo.chain << " from crop "
 		<< configInfo.crop << ", scaler ratio "
-		<< config.chain.scalerRatio;
+		<< config.chain.scalerRatio
+		<< (config.af.available ? "; focus " : "; fixed focus")
+		<< (config.af.available
+			    ? std::to_string(config.af.minPosition) + ".." +
+				      std::to_string(config.af.maxPosition)
+			    : std::string());
 
 	for (const auto &a : algorithms()) {
 		Algorithm *algo = static_cast<Algorithm *>(a.get());
@@ -498,7 +558,9 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 }
 
 /*
- * The sensor is written only when the exposure loop actually moved.
+ * The sensor and the lens are written only where they actually moved, and the
+ * two are independent: either list can be empty in a call that carries the
+ * other.
  *
  * Pushing the same pair every frame is not harmless: it is what makes an
  * algorithm that has decided to stop deciding -- the AGC held by its own
@@ -506,25 +568,44 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
  * sensor anyway, so an exposure set from outside is overwritten on the next
  * statistics buffer and the sweep that was supposed to measure something
  * measures nothing.
+ *
+ * The lens has a second reason. A focus write is an i2c transaction on a bus
+ * this actuator shares with the sensor, so repeating one the actuator is
+ * already at buys nothing and costs a transfer per frame.
  */
 void IPAExynosBECore::setControls()
 {
 	const IPAActiveState &state = context_.activeState;
 
-	if (haveSent_ && state.agc.exposure == sentExposure_ &&
-	    state.agc.gainCode == sentGainCode_)
+	bool sensor = !haveSent_ || state.agc.exposure != sentExposure_ ||
+		      state.agc.gainCode != sentGainCode_;
+	bool lens = state.af.position &&
+		    (!sentPosition_ || *state.af.position != *sentPosition_);
+
+	if (!sensor && !lens)
 		return;
 
 	ControlList step(context_.sensorControls);
+	ControlList focus(context_.lensControls);
 
-	step.set(V4L2_CID_EXPOSURE, state.agc.exposure);
-	step.set(V4L2_CID_ANALOGUE_GAIN, state.agc.gainCode);
+	if (sensor) {
+		step.set(V4L2_CID_EXPOSURE, state.agc.exposure);
+		step.set(V4L2_CID_ANALOGUE_GAIN, state.agc.gainCode);
+	}
 
-	setSensorControls.emit(step);
+	if (lens)
+		focus.set(V4L2_CID_FOCUS_ABSOLUTE, *state.af.position);
 
-	sentExposure_ = state.agc.exposure;
-	sentGainCode_ = state.agc.gainCode;
-	haveSent_ = true;
+	setSensorControls.emit(step, focus);
+
+	if (sensor) {
+		sentExposure_ = state.agc.exposure;
+		sentGainCode_ = state.agc.gainCode;
+		haveSent_ = true;
+	}
+
+	if (lens)
+		sentPosition_ = state.af.position;
 }
 
 } /* namespace ipa::exynos_becore */
