@@ -149,9 +149,16 @@ struct IPAActiveState {
 	 * default position: it means nothing has asked for the lens to be
 	 * anywhere, so nothing writes to it.
 	 *
+	 * `state` and `pauseState` are libcamera's AfState and AfPauseState,
+	 * which are the algorithm's whole externally visible state -- there is
+	 * no control that reports where the lens is, because reporting that
+	 * means reporting dioptres.
 	 */
 	struct {
 		std::optional<int32_t> position;
+		int32_t mode;
+		int32_t state;
+		int32_t pauseState;
 	} af;
 };
 
@@ -190,6 +197,12 @@ struct IPAFrameContext : public FrameContext {
 		Matrix matrix;
 	} ccm;
 
+	struct {
+		std::optional<int32_t> position;
+		int32_t mode;
+		int32_t state;
+		int32_t pauseState;
+	} af;
 };
 
 struct IPAContext {
