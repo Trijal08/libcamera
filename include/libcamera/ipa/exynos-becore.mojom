@@ -17,12 +17,37 @@ struct IPAConfigInfo {
 	 */
 	libcamera.Rectangle crop;
 	libcamera.Size chain;
+
+	/*
+	 * The focus actuator's controls, and **not** at init() with the
+	 * sensor's, even though that is where the decision to advertise
+	 * autofocus has to be made.
+	 *
+	 * configure() resets the ControlSerializer on both sides of the IPC,
+	 * which destroys every ControlId it created for a map received before
+	 * it. A map the IPA kept from init() has dangling keys from that moment
+	 * on, and serialising a ControlList built over one sends an entry of
+	 * zeroes -- which the far side rejects as a control of type 0, in an
+	 * assertion three layers from the cause. So the map has to arrive
+	 * *after* the reset, which means here.
+	 */
+	libcamera.ControlInfoMap lensControls;
 };
 
 interface IPAExynosBECoreInterface {
+	/*
+	 * `lensPresent` is whether this camera has a focus actuator, and it is
+	 * a flag rather than the actuator's controls because of what init() is
+	 * for: the algorithms are constructed here and say what they take, so
+	 * whether autofocus is advertised has to be settled by now -- an
+	 * application can list a camera's controls before it configures one.
+	 * The actuator's range and its control map are a configuration's, and
+	 * arrive with one; see IPAConfigInfo.
+	 */
 	init(libcamera.IPASettings settings,
 	     libcamera.IPACameraSensorInfo sensorInfo,
-	     libcamera.ControlInfoMap sensorControls)
+	     libcamera.ControlInfoMap sensorControls,
+	     bool lensPresent)
 		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
 	start() => (int32 ret);
 	stop();
@@ -44,5 +69,6 @@ interface IPAExynosBECoreEventInterface {
 	paramsComputed(uint32 request, uint32 bytesused,
 		       uint32 frontEndBytesused);
 	metadataReady(uint32 request, libcamera.ControlList metadata);
-	setSensorControls(libcamera.ControlList sensorControls);
+	setSensorControls(libcamera.ControlList sensorControls,
+			  libcamera.ControlList lensControls);
 };
