@@ -1298,7 +1298,30 @@ void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 		data->freeParamsBuffers();
 	}
 
-	data->frames_.clear();
+	/*
+	 * Anything still tracked never reached the driver, so streamOff() above
+	 * did not cancel it: queueRequestDevice() records the frame and asks
+	 * the IPA for parameters, and the image buffer is only queued later
+	 * from paramsComputed().  A request whose round trip had not come back
+	 * has nothing in the video device to be cancelled, nothing else will
+	 * ever complete it, and PipelineHandler::stop() asserts that the
+	 * camera's queue is empty -- so dropping the bookkeeping on its own
+	 * aborts the process.  Anything the driver did complete is already out
+	 * of frames_, so this cancels exactly the ones nobody else will.
+	 */
+	while (!data->frames_.empty()) {
+		Request *request = data->frames_.begin()->second.request;
+
+		data->releaseFrame(request);
+
+		for (const auto &[stream, buffer] : request->buffers()) {
+			buffer->_d()->cancel();
+			completeBuffer(request, buffer);
+		}
+
+		completeRequest(request);
+	}
+
 	dev->releaseBuffers();
 }
 
