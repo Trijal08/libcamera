@@ -4619,6 +4619,42 @@ algorithms:
           16384
         ]
 
+      # The guide curve: the map itself, where the adjustment above is
+      # what it is applied through.  The driver's default under this
+      # is an identity ramp, which is why local tone mapping has been
+      # doing nothing -- two of its three inputs were neutral.
+      #
+      # Unlike the tone adjustment this is **not** derived.  It is the
+      # tone mapper's own per-frame output, and this is the value it
+      # converges to: the `gmap_lut` of 174 of the 426 captured
+      # programs exactly, and of 400 of them to within 54 of 32767.
+      # The two other variants track the camera rather than the scene.
+      #
+      # What computes it is `LocalToneMappingNode::ProcessInput`, from
+      # the AE result, the short and long TET, and a bilateral-grid
+      # statistic no captured session ever enabled.  Until that is
+      # recovered a constant is the honest approximation, and it is a
+      # much better one than an identity: it lifts sample 1 of 128
+      # from 258 to 4391 and converges with identity at the top.
+      guide_curve: [
+           1750,  4391,  6364,  7940,  9251, 10374, 11356, 12230,
+          13015, 13730, 14385, 14988, 15549, 16074, 16563, 17026,
+          17461, 17874, 18267, 18642, 18999, 19341, 19668, 19982,
+          20283, 20573, 20853, 21124, 21386, 21640, 21885, 22122,
+          22354, 22578, 22795, 23008, 23215, 23415, 23613, 23803,
+          23991, 24173, 24351, 24526, 24696, 24864, 25027, 25188,
+          25344, 25498, 25649, 25797, 25943, 26085, 26227, 26363,
+          26499, 26632, 26762, 26892, 27017, 27143, 27265, 27385,
+          27506, 27622, 27737, 27852, 27963, 28074, 28184, 28290,
+          28396, 28502, 28604, 28706, 28808, 28907, 29004, 29102,
+          29198, 29291, 29385, 29479, 29569, 29659, 29748, 29837,
+          29923, 30010, 30096, 30180, 30263, 30345, 30428, 30509,
+          30588, 30667, 30747, 30825, 30901, 30977, 31053, 31129,
+          31202, 31274, 31347, 31420, 31492, 31561, 31631, 31701,
+          31771, 31839, 31906, 31973, 32040, 32107, 32171, 32236,
+          32300, 32364, 32428, 32491, 32552, 32614, 32675, 32737
+        ]
+
   # The demosaic's tuning, as a grid the IPA walks per frame.
   #
   # From

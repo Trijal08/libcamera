@@ -13,6 +13,13 @@
  * That is what makes it a grade rather than a description of the hardware, and
  * so userspace's to send. The driver's own default under it is an identity: a
  * working picture, and a visibly flatter one.
+ *
+ * The guide curve is sent too, and it is a different kind of thing again --
+ * not a grade and not a calibration, but the tone mapper's own output, shipped
+ * as the constant it converges to because nothing here computes it yet. The
+ * tuning file says which is which. Until this was sent, *both* of the block's
+ * shaping inputs were neutral: an identity guide curve under a real tone
+ * adjustment, which is a global tone map with the local part switched off.
  */
 
 #include "ltm.h"
@@ -42,48 +49,86 @@ Ltm::Ltm()
 	enabled_ = !getenv("EXYNOS_BECORE_LTM_OFF");
 }
 
-int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+/*
+ * Both curves are read the same way, because the two failures worth catching
+ * are the same for both: a sample outside the block's fixed-point range, and a
+ * curve that goes backwards.  The driver refuses both, and so does this -- a
+ * tone curve that inverts contrast over an interval is what a sign or ordering
+ * error looks like, and failing here names the tuning file where failing there
+ * names a buffer.
+ */
+int Ltm::readCurve(const ValueNode &node, const char *what,
+		   unsigned int points, unsigned int one, uint16_t *out)
 {
-	const ValueNode &node = tuningData["tone_adjust"];
+	unsigned int i = 0;
 
-	if (node.size() != EXYNOS_BECORE_LTM_TONE_ADJUST_POINTS) {
+	if (node.size() != points) {
 		LOG(ExynosBECoreLtm, Error)
-			<< "The tone adjustment has " << node.size()
-			<< " samples, expected "
-			<< EXYNOS_BECORE_LTM_TONE_ADJUST_POINTS;
+			<< "The " << what << " has " << node.size()
+			<< " samples, expected " << points;
 		return -EINVAL;
 	}
 
-	ToneAdjust curve;
-	unsigned int i = 0;
-
 	for (const auto &sample : node.asList()) {
 		auto value = sample.get<uint16_t>();
-		if (!value || *value > EXYNOS_BECORE_LTM_TONE_ADJUST_ONE) {
+
+		if (!value || *value > one) {
 			LOG(ExynosBECoreLtm, Error)
-				<< "Tone adjustment sample " << i
-				<< " is not a Q14 value in the unit interval";
+				<< "The " << what << "'s sample " << i
+				<< " is not in the unit interval at this scale";
 			return -EINVAL;
 		}
-		/*
-		 * The driver refuses a curve that goes backwards, and so does
-		 * this: a tone curve that inverts contrast over an interval is
-		 * what a sign or ordering error looks like, and failing here
-		 * names the tuning file where failing there names a buffer.
-		 */
-		if (i && *value < curve[i - 1]) {
+
+		if (i && *value < out[i - 1]) {
 			LOG(ExynosBECoreLtm, Error)
-				<< "The tone adjustment decreases at sample " << i;
+				<< "The " << what << " decreases at sample " << i;
 			return -EINVAL;
 		}
-		curve[i++] = *value;
+
+		out[i++] = *value;
 	}
 
-	curve_ = curve;
+	return 0;
+}
+
+int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+{
+	ToneAdjust toneAdjust;
+	GuideCurve guide;
+	int ret;
+
+	ret = readCurve(tuningData["tone_adjust"], "tone adjustment",
+			EXYNOS_BECORE_LTM_TONE_ADJUST_POINTS,
+			EXYNOS_BECORE_LTM_TONE_ADJUST_ONE, toneAdjust.data());
+	if (ret)
+		return ret;
+
+	toneAdjust_ = toneAdjust;
 
 	LOG(ExynosBECoreLtm, Info)
-		<< "Tone adjustment: " << curve.size() << " Q14 samples, "
-		<< curve.front() << ".." << curve.back();
+		<< "Tone adjustment: " << toneAdjust.size() << " Q14 samples, "
+		<< toneAdjust.front() << ".." << toneAdjust.back();
+
+	/*
+	 * The guide curve is optional, and absence is not a degraded mode --
+	 * it is what every tuning file said until the curve was recovered, and
+	 * it leaves the driver's identity ramp in place.
+	 */
+	const ValueNode &node = tuningData["guide_curve"];
+
+	if (!node)
+		return 0;
+
+	ret = readCurve(node, "guide curve", EXYNOS_BECORE_LTM_CURVE_POINTS,
+			EXYNOS_BECORE_LTM_CURVE_ONE, guide.data());
+	if (ret)
+		return ret;
+
+	guide_ = guide;
+
+	LOG(ExynosBECoreLtm, Info)
+		<< "Guide curve: " << guide.size() << " Q15 samples, "
+		<< guide.front() << ".." << guide.back();
 
 	return 0;
 }
@@ -99,14 +144,24 @@ void Ltm::prepare([[maybe_unused]] IPAContext &context,
 		  [[maybe_unused]] IPAFrameContext &frameContext,
 		  ExynosBECoreParams *params)
 {
-	if (!curve_ || !enabled_)
+	if (!enabled_)
 		return;
 
-	auto ltm = params->backEnd->block<BECoreBlocks::LtmToneAdjust>();
-	ltm.setEnabled(true);
+	if (toneAdjust_) {
+		auto ltm = params->backEnd->block<BECoreBlocks::LtmToneAdjust>();
+		ltm.setEnabled(true);
 
-	for (unsigned int i = 0; i < EXYNOS_BECORE_LTM_TONE_ADJUST_POINTS; i++)
-		ltm->curve[i] = (*curve_)[i];
+		for (unsigned int i = 0; i < EXYNOS_BECORE_LTM_TONE_ADJUST_POINTS; i++)
+			ltm->curve[i] = (*toneAdjust_)[i];
+	}
+
+	if (guide_) {
+		auto ltm = params->backEnd->block<BECoreBlocks::LtmCurve>();
+		ltm.setEnabled(true);
+
+		for (unsigned int i = 0; i < EXYNOS_BECORE_LTM_CURVE_POINTS; i++)
+			ltm->curve[i] = (*guide_)[i];
+	}
 }
 
 REGISTER_IPA_ALGORITHM(Ltm, "Ltm")
