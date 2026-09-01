@@ -17,6 +17,7 @@ namespace libcamera {
 namespace ipa::exynos_becore {
 
 using ToneAdjust = std::array<uint16_t, EXYNOS_BECORE_LTM_TONE_ADJUST_POINTS>;
+using GuideCurve = std::array<uint16_t, EXYNOS_BECORE_LTM_CURVE_POINTS>;
 
 namespace algorithms {
 
@@ -32,7 +33,11 @@ public:
 		     ExynosBECoreParams *params) override;
 
 private:
-	std::optional<ToneAdjust> curve_;
+	int readCurve(const ValueNode &node, const char *what, unsigned int points,
+		      unsigned int one, uint16_t *out);
+
+	std::optional<ToneAdjust> toneAdjust_;
+	std::optional<GuideCurve> guide_;
 	bool enabled_ = true;
 };
 
