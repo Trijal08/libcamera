@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <utility>
 #include <vector>
 
 #include "algorithm.h"
@@ -20,6 +21,26 @@ struct Illuminant {
 	int32_t cct;
 	double rg;
 	double bg;
+};
+
+/*
+ * A raw R/G and B/G, which is what a point on the locus is and also what one
+ * metered region reduces to.  The same type for both is deliberate: the whole
+ * estimate is the question of how far one is from the other.
+ */
+struct Chromaticity {
+	double rg;
+	double bg;
+};
+
+/*
+ * How likely each illuminant is at one scene brightness, as a polyline over
+ * colour temperature.  This is the half of the estimate that does not come
+ * from the picture.
+ */
+struct Prior {
+	double bv;
+	std::vector<std::pair<double, double>> likelihood;
 };
 
 namespace algorithms {
@@ -47,12 +68,22 @@ public:
 			     ControlList &metadata) override;
 
 private:
+	int readPriors(const ValueNode &tuningData);
 	double project(double rg, double bg) const;
+	Chromaticity chromaticityFor(double cct) const;
 	double temperatureOf(const WhiteBalanceGains &gains) const;
 	WhiteBalanceGains gainsFor(double cct) const;
+	double colourError(const std::vector<Chromaticity> &zones, double cct) const;
+	double priorAt(double bv, double cct) const;
+	double search(const std::vector<Chromaticity> &zones, double bv) const;
 
 	std::vector<Illuminant> locus_;
+	std::vector<Prior> priors_;
 	double damping_ = 0.5;
+	double deltaLimit_ = 0.2;
+	double priorWeight_ = 1.0;
+	double minUsableFraction_ = 0.5;
+	unsigned int minZones_ = 8;
 };
 
 } /* namespace algorithms */

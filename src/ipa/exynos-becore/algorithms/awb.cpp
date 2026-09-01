@@ -4,7 +4,13 @@
  *
  * Google zumapro BE-core auto white balance
  *
- * Grey world over the front end's white balance grid, which **is metered
+ * A search along the calibrated illuminant locus for the temperature that
+ * makes the most of the frame neutral, weighted by how likely that
+ * temperature is at the scene's brightness.  Not grey world: what replaced it
+ * is described at process(), and the picture that made the case is in
+ * `research/data/camera-comparison-2026-09-01/`.
+ *
+ * It runs over the front end's white balance grid, which **is metered
  * before the gains rather than through them** -- so what it reports is the
  * illuminant itself and the gains are the estimate, not a correction to it.
  *
@@ -33,6 +39,8 @@
 #include <libcamera/base/log.h>
 
 #include <libcamera/control_ids.h>
+
+#include "brightness.h"
 
 namespace libcamera {
 
@@ -66,6 +74,18 @@ uint32_t toQ12(double gain)
 int Awb::init(IPAContext &context, const ValueNode &tuningData)
 {
 	damping_ = tuningData["damping"].get<double>(damping_);
+	deltaLimit_ = tuningData["deltaLimit"].get<double>(deltaLimit_);
+	priorWeight_ = tuningData["priorWeight"].get<double>(priorWeight_);
+	minUsableFraction_ =
+		tuningData["minUsableFraction"].get<double>(minUsableFraction_);
+	minZones_ = tuningData["minZones"].get<uint32_t>(minZones_);
+
+	if (deltaLimit_ <= 0.0) {
+		LOG(ExynosBECoreAwb, Error)
+			<< "Awb.deltaLimit has to be positive -- it is the"
+			   " squared error at which a region stops voting";
+		return -EINVAL;
+	}
 
 	for (const auto &point : tuningData["locus"].asList()) {
 		auto cct = point["cct"].get<int32_t>();
@@ -108,6 +128,10 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
 		return -EINVAL;
 	}
 
+	int ret = readPriors(tuningData);
+	if (ret)
+		return ret;
+
 	context.ctrlMap[&controls::ColourGains] =
 		ControlInfo(0.0f, EXYNOS_ISPFE_WB_GAIN_MAX / float(EXYNOS_ISPFE_WB_GAIN_ONE),
 			    1.0f);
@@ -117,7 +141,89 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
 
 	LOG(ExynosBECoreAwb, Info)
 		<< "Illuminant locus: " << locus_.size() << " points from "
-		<< locus_.front().cct << " to " << locus_.back().cct << " K";
+		<< locus_.front().cct << " to " << locus_.back().cct << " K, "
+		<< priors_.size() << " brightness priors";
+
+	return 0;
+}
+
+/*
+ * The likelihood of each illuminant at each scene brightness, which is the
+ * only part of this algorithm that is not a measurement of the module.
+ *
+ * It is derived rather than chosen -- `camera-becore-ccm.py` emits it from the
+ * vendor's own colour matrix table, on the argument that the illuminants a
+ * manufacturer ships a matrix for at a given brightness are the illuminants it
+ * expects to meet there.  Above about bv 7 that table carries daylight
+ * matrices only, so tungsten outdoors is what this rules out.  The bounds at
+ * both ends are the locus's calibrated range rather than its extent: its four
+ * outermost points are table clamps, not measured illuminants.
+ *
+ * Missing priors are not an error.  Without them this is the search alone,
+ * which is the half that does the work; see the note at coarse search.
+ */
+int Awb::readPriors(const ValueNode &tuningData)
+{
+	const ValueNode &priors = tuningData["priors"];
+
+	if (!priors)
+		return 0;
+
+	for (const auto &entry : priors.asList()) {
+		auto bv = entry["bv"].get<double>();
+		auto temperatures =
+			entry["cct"].get<std::vector<double>>();
+		auto probabilities =
+			entry["probability"].get<std::vector<double>>();
+
+		if (!bv || !temperatures || !probabilities ||
+		    temperatures->size() != probabilities->size() ||
+		    temperatures->empty()) {
+			LOG(ExynosBECoreAwb, Error)
+				<< "Awb.priors[" << priors_.size()
+				<< "] wants a bv and equal-length cct and"
+				   " probability lists";
+			return -EINVAL;
+		}
+
+		/*
+		 * Interpolating between two brightnesses needs them ordered,
+		 * and a zero probability would make the log of it infinite --
+		 * an illuminant this refuses outright rather than merely
+		 * doubts is not something a prior should be able to express.
+		 */
+		if (!priors_.empty() && *bv <= priors_.back().bv) {
+			LOG(ExynosBECoreAwb, Error)
+				<< "Awb.priors is not sorted at bv " << *bv;
+			return -EINVAL;
+		}
+
+		Prior prior = { *bv, {} };
+		double last = 0.0;
+
+		for (unsigned int i = 0; i < temperatures->size(); i++) {
+			if ((*probabilities)[i] <= 0.0) {
+				LOG(ExynosBECoreAwb, Error)
+					<< "Awb.priors[" << priors_.size()
+					<< "] has a probability that is not"
+					   " positive";
+				return -EINVAL;
+			}
+
+			if (i && (*temperatures)[i] <= last) {
+				LOG(ExynosBECoreAwb, Error)
+					<< "Awb.priors[" << priors_.size()
+					<< "] is not sorted at "
+					<< (*temperatures)[i] << " K";
+				return -EINVAL;
+			}
+
+			last = (*temperatures)[i];
+			prior.likelihood.push_back({ last, (*probabilities)[i] });
+		}
+
+		priors_.push_back(std::move(prior));
+	}
 
 	return 0;
 }
@@ -225,7 +331,7 @@ double Awb::temperatureOf(const WhiteBalanceGains &gains) const
  * than extrapolating: the locus is what the module was measured against, and
  * past its ends there is no measurement to continue.
  */
-WhiteBalanceGains Awb::gainsFor(double cct) const
+Chromaticity Awb::chromaticityFor(double cct) const
 {
 	unsigned int i = 0;
 
@@ -236,13 +342,181 @@ WhiteBalanceGains Awb::gainsFor(double cct) const
 	const Illuminant &b = locus_[i + 1];
 	double span = b.cct - a.cct;
 	double t = span > 0.0 ? std::clamp((cct - a.cct) / span, 0.0, 1.0) : 0.0;
-	double rg = std::exp(std::log(a.rg) + t * (std::log(b.rg) - std::log(a.rg)));
-	double bg = std::exp(std::log(a.bg) + t * (std::log(b.bg) - std::log(a.bg)));
 
 	return {
-		toQ12(1.0 / rg), EXYNOS_ISPFE_WB_GAIN_ONE,
-		EXYNOS_ISPFE_WB_GAIN_ONE, toQ12(1.0 / bg),
+		std::exp(std::log(a.rg) + t * (std::log(b.rg) - std::log(a.rg))),
+		std::exp(std::log(a.bg) + t * (std::log(b.bg) - std::log(a.bg))),
 	};
+}
+
+WhiteBalanceGains Awb::gainsFor(double cct) const
+{
+	const Chromaticity neutral = chromaticityFor(cct);
+
+	return {
+		toQ12(1.0 / neutral.rg), EXYNOS_ISPFE_WB_GAIN_ONE,
+		EXYNOS_ISPFE_WB_GAIN_ONE, toQ12(1.0 / neutral.bg),
+	};
+}
+
+/*
+ * How far this frame is from neutral if the light is at `cct`, summed over the
+ * metered regions -- and **saturating**, which is the whole point.
+ *
+ * A region that no illuminant on the locus can make grey is not evidence about
+ * the light.  A blue sky is blue under every candidate, so once its error
+ * passes `deltaLimit` it contributes that constant to every candidate alike
+ * and stops choosing between them.  Only regions some candidate can bring near
+ * neutral discriminate, which is grey-*pixel* selection written as a robust
+ * loss instead of a threshold: nothing has to decide what a region *is*.
+ *
+ * That is what a frame of mostly sky needs, and it is what the average this
+ * replaced could not do -- an average has no way to weigh a region less, so a
+ * blue half-frame moved the estimate exactly as far as the sky was blue.
+ * Measured on `research/data/camera-comparison-2026-09-01/`: the average of
+ * that frame is within 6 per cent of neutral, which is grey world succeeding
+ * at its own definition and getting the light wrong by nearly two stops of
+ * red-to-blue gain ratio.
+ *
+ * The chromaticities are the grid's own, not the gains': the grid is metered
+ * before them, so a candidate is tested against what the sensor saw rather
+ * than against what the last frame was corrected with.  Upstream's equivalent
+ * has to divide the applied gains back out first, and cannot be checked
+ * against the ideal because its statistics have already been through them.
+ */
+double Awb::colourError(const std::vector<Chromaticity> &zones, double cct) const
+{
+	const Chromaticity neutral = chromaticityFor(cct);
+	double sum = 0.0;
+
+	for (const Chromaticity &zone : zones) {
+		double deltaR = zone.rg / neutral.rg - 1.0;
+		double deltaB = zone.bg / neutral.bg - 1.0;
+
+		sum += std::min(deltaR * deltaR + deltaB * deltaB, deltaLimit_);
+	}
+
+	return sum;
+}
+
+/*
+ * How likely `cct` is at brightness `bv`, interpolated between the two
+ * brightnesses either side of it and held flat past the ends.  A brightness
+ * outside the table is not extrapolated: past the ends there is no table to
+ * continue, the same rule the locus follows.
+ */
+double Awb::priorAt(double bv, double cct) const
+{
+	if (priors_.empty())
+		return 1.0;
+
+	auto evaluate = [](const Prior &prior, double t) {
+		const auto &points = prior.likelihood;
+
+		if (t <= points.front().first)
+			return points.front().second;
+		if (t >= points.back().first)
+			return points.back().second;
+
+		for (unsigned int i = 0; i + 1 < points.size(); i++) {
+			if (t > points[i + 1].first)
+				continue;
+
+			double span = points[i + 1].first - points[i].first;
+			double u = span > 0.0 ? (t - points[i].first) / span : 0.0;
+
+			return points[i].second +
+			       u * (points[i + 1].second - points[i].second);
+		}
+
+		return points.back().second;
+	};
+
+	if (bv <= priors_.front().bv)
+		return evaluate(priors_.front(), cct);
+	if (bv >= priors_.back().bv)
+		return evaluate(priors_.back(), cct);
+
+	for (unsigned int i = 0; i + 1 < priors_.size(); i++) {
+		if (bv > priors_[i + 1].bv)
+			continue;
+
+		double span = priors_[i + 1].bv - priors_[i].bv;
+		double t = span > 0.0 ? (bv - priors_[i].bv) / span : 0.0;
+
+		return evaluate(priors_[i], cct) * (1.0 - t) +
+		       evaluate(priors_[i + 1], cct) * t;
+	}
+
+	return evaluate(priors_.back(), cct);
+}
+
+/*
+ * The most likely illuminant: the temperature minimising the colour error less
+ * the log of its prior likelihood, which is the log likelihood of the whole
+ * estimate up to a constant.
+ *
+ * **The search is what fixes a sky, and the prior is the safety net.** Said
+ * the other way round because it is tempting to believe the opposite: a prior
+ * cannot rescue an error surface whose minimum is in the wrong place, and the
+ * saturating error is what stops the sky putting it there. What the prior adds
+ * is a refusal to believe an illuminant that the brightness makes implausible
+ * -- tungsten in daylight -- and a bound at the ends of the calibrated locus.
+ *
+ * Stepped in mireds rather than kelvin because that is the scale the locus is
+ * even in: 500 K matters at the warm end and is invisible at the cool one, and
+ * a search stepped in kelvin spends most of its samples where nothing changes.
+ * The step is a hundredth of the locus's own span, and the parabola through
+ * the winning sample and its neighbours takes the answer below it -- the same
+ * refinement upstream makes, and for the same reason, which is that the error
+ * surface is smooth and the sampling is not the precision anyone wants.
+ *
+ * The sum is over regions and the prior is per frame, so their balance depends
+ * on how many regions the grid has. That is upstream's arrangement too;
+ * `priorWeight` is the knob if a grid geometry ever makes it wrong.
+ */
+double Awb::search(const std::vector<Chromaticity> &zones, double bv) const
+{
+	constexpr unsigned int kSteps = 100;
+
+	double warmest = 1e6 / locus_.front().cct;
+	double coolest = 1e6 / locus_.back().cct;
+	double step = (warmest - coolest) / kSteps;
+	double best = 0.0;
+	unsigned int bestStep = 0;
+	std::vector<double> scores;
+
+	scores.reserve(kSteps + 1);
+
+	for (unsigned int i = 0; i <= kSteps; i++) {
+		double cct = 1e6 / (coolest + i * step);
+		double score = colourError(zones, cct) -
+			       priorWeight_ * std::log(priorAt(bv, cct));
+
+		scores.push_back(score);
+
+		if (!i || score < best) {
+			best = score;
+			bestStep = i;
+		}
+	}
+
+	double offset = 0.0;
+
+	if (bestStep > 0 && bestStep < kSteps) {
+		double a = scores[bestStep - 1];
+		double b = scores[bestStep];
+		double c = scores[bestStep + 1];
+		double curvature = a - 2 * b + c;
+
+		if (curvature > 0.0)
+			offset = std::clamp(0.5 * (a - c) / curvature, -1.0, 1.0);
+	}
+
+	double mired = coolest + (bestStep + offset) * step;
+
+	return std::clamp<double>(1e6 / mired, locus_.front().cct,
+				  locus_.back().cct);
 }
 
 /*
@@ -328,7 +602,10 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		return;
 
 	const exynos_ispfe_stats_awb &awb = stats->awb;
+	std::vector<Chromaticity> zones;
 	double sums[4] = {};
+
+	zones.reserve(awb.header.rows * awb.header.columns);
 
 	for (unsigned int row = 0; row < awb.header.rows; row++) {
 		for (unsigned int col = 0; col < awb.header.columns; col++) {
@@ -338,10 +615,51 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 			if (!region.usable_count)
 				continue;
 
+			/*
+			 * The hardware has already dropped the dark and the
+			 * saturated samples from the sums rather than clamping
+			 * them in, and it reports how many of each it dropped.
+			 * A region that kept only a minority of its cell is
+			 * still a mean, but of whatever survived a clipped
+			 * highlight or a black shadow -- so it is thrown away
+			 * here rather than trusted equally.  This is the only
+			 * gate; everything else is left to the error being
+			 * saturating.
+			 */
+			unsigned int counted = region.usable_count +
+					       region.dark_count +
+					       region.saturated_count;
+			if (counted && region.usable_count <
+					       minUsableFraction_ * counted)
+				continue;
+
+			double channels[4];
 			for (unsigned int c = 0; c < 4; c++)
-				sums[c] += static_cast<double>(region.sum[c]) /
-					   region.usable_count;
+				channels[c] = static_cast<double>(region.sum[c]) /
+					      region.usable_count;
+
+			double g = (channels[1] + channels[2]) / 2;
+			if (g <= 0.0 || channels[0] <= 0.0 || channels[3] <= 0.0)
+				continue;
+
+			for (unsigned int c = 0; c < 4; c++)
+				sums[c] += channels[c];
+
+			zones.push_back({ channels[0] / g, channels[3] / g });
 		}
+	}
+
+	/*
+	 * Too little of the frame is usable to say anything about the light,
+	 * so the last estimate stands.  It is a better answer than one made
+	 * from a handful of regions, and unlike a fallback illuminant it does
+	 * not put a step in the picture every time a frame is marginal.
+	 */
+	if (zones.size() < minZones_) {
+		LOG(ExynosBECoreAwb, Debug)
+			<< "Holding the white balance: " << zones.size()
+			<< " usable regions, " << minZones_ << " wanted";
+		return;
 	}
 
 	double green = (sums[1] + sums[2]) / 2;
@@ -349,25 +667,17 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		return;
 
 	/*
-	 * Grey world says what would make *this frame's average* neutral, which
-	 * is a measurement of the scene and not of the light: content that is
-	 * not itself neutral drags it, and the further from neutral the
-	 * content, the further it goes.  Inverting that average directly is
-	 * what leaves a warm room looking green.
+	 * The illuminant the frame is most consistent with, which is not the
+	 * illuminant that would make its average neutral.  What the difference
+	 * is worth is a whole picture: see colourError().
 	 *
-	 * So the estimate is projected onto the locus this module was
-	 * calibrated against before it is believed.  What comes back is the
-	 * nearest illuminant the light can actually be, and the gains taken are
-	 * the vendor's own for that illuminant rather than the reciprocal of an
-	 * average.  It is the same move libipa's AwbBayes makes with its
-	 * ctR_/ctB_ curves, without the search or the priors.
-	 *
-	 * It does not make grey world unbiased -- a scene that averages green
-	 * still projects to a cooler illuminant than the real one -- but it
-	 * bounds the error to a point on the locus instead of anywhere in the
-	 * chromaticity plane.
+	 * The temperature is the answer rather than a projection of one, so
+	 * the gains taken are the vendor's own for that illuminant and the
+	 * colour matrix and colour LUT that key on it are being indexed by
+	 * something the search actually chose.
 	 */
-	double cct = project(sums[0] / green, sums[3] / green);
+	double bv = brightnessValue(context);
+	double cct = search(zones, bv);
 	const WhiteBalanceGains wanted = gainsFor(cct);
 
 	/*
@@ -393,14 +703,20 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	 */
 	context.activeState.awb.automatic.colourTemperature = temperatureOf(gains);
 
+	/*
+	 * The frame average is still reported, because it is what grey world
+	 * would have answered and the gap between the two is the only thing
+	 * that says this algorithm is doing anything.
+	 */
 	LOG(ExynosBECoreAwb, Debug)
 		<< "White balance red "
 		<< gains[EXYNOS_ISPFE_WB_RED] / double(EXYNOS_ISPFE_WB_GAIN_ONE)
 		<< "x blue "
 		<< gains[EXYNOS_ISPFE_WB_BLUE] / double(EXYNOS_ISPFE_WB_GAIN_ONE)
-		<< "x (illuminant " << green / sums[0] << ", " << green / sums[3]
-		<< ", " << context.activeState.awb.automatic.colourTemperature
-		<< " K)";
+		<< "x (" << context.activeState.awb.automatic.colourTemperature
+		<< " K, searched " << cct << " K at bv " << bv << " over "
+		<< zones.size() << " regions, grey world would say "
+		<< project(sums[0] / green, sums[3] / green) << " K)";
 }
 
 void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
