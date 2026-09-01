@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+#
+# Copyright (C) 2026, Steffen Deusch
+#
+%YAML 1.1
+---
+# Google zumapro BE-core specific vendor controls
+vendor: exynos_becore
+controls:
+  - LocalToneMapping:
+      type: bool
+      direction: inout
+      description: |
+        Whether the back end's local tone mapper runs.
+
+        The block divides the frame into 32 x 24 regions and gives each one its
+        own tone curve, computed per frame from the front end's own reduced
+        picture of the scene. Switching it off leaves the block at the identity
+        it comes up in, which is also the vendor stack's cold-start state, and
+        is the only way to see what it is doing: the difference is local
+        contrast, so it is not visible in any single statistic.
+
+        Defaults to enabled.
