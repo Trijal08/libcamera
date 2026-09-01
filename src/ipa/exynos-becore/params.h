@@ -9,7 +9,7 @@
  * V4L2Params does the rest -- the buffer header, the version, the per-block
  * headers and their sizes.
  *
- * All eight of BE-core's block types are listed even though the IPA fills one
+ * All of BE-core's block types are listed even though the IPA fills only some
  * of them today. The table is what a new algorithm needs to exist before it
  * can be written, and a name here costs nothing.
  */
@@ -38,6 +38,7 @@ enum class BECoreBlocks : uint16_t {
 	ByrDns,
 	Dmsc,
 	LtmToneAdjust,
+	LtmGrid,
 };
 
 namespace details {
@@ -63,6 +64,7 @@ BECORE_DEFINE_BLOCK_TYPE(Yuvnr,		yuvnr,		BLOCK_YUVNR);
 BECORE_DEFINE_BLOCK_TYPE(ByrDns,	byr_dns,	BLOCK_BYR_DNS);
 BECORE_DEFINE_BLOCK_TYPE(Dmsc,		dmsc,		BLOCK_DMSC);
 BECORE_DEFINE_BLOCK_TYPE(LtmToneAdjust,	ltm_tone_adjust, BLOCK_LTM_TONE_ADJUST);
+BECORE_DEFINE_BLOCK_TYPE(LtmGrid,	ltm_grid,	BLOCK_LTM_GRID);
 
 struct param_traits {
 	using id_type = BECoreBlocks;
