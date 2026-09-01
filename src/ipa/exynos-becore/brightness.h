@@ -46,13 +46,13 @@ namespace ipa::exynos_becore {
  * photographic range positive and gives it 1/32-stop resolution; the colour
  * LUT's cells are plain stops. Same quantity, two encodings.
  */
-inline double brightnessValue(const IPAContext &context,
-			      const IPAFrameContext &frameContext)
+inline double brightnessValue(const IPAContext &context, int32_t exposure,
+			      int32_t gainCode)
 {
-	double time = frameContext.agc.exposure *
+	double time = exposure *
 		      context.configuration.sensor.lineDuration.get<std::ratio<1>>();
 	double iso = context.configuration.lens.baseIso *
-		     context.camHelper->gain(frameContext.agc.gainCode);
+		     context.camHelper->gain(gainCode);
 	double aperture = context.configuration.lens.aperture;
 
 	/*
@@ -70,6 +70,30 @@ inline double brightnessValue(const IPAContext &context,
 		bv += std::log2(context.activeState.agc.luma / 0.18);
 
 	return bv;
+}
+
+/*
+ * The same value for a frame, which is how the colour tables ask for it: they
+ * are applied to one frame and index on the exposure that frame was taken
+ * with.
+ */
+inline double brightnessValue(const IPAContext &context,
+			      const IPAFrameContext &frameContext)
+{
+	return brightnessValue(context, frameContext.agc.exposure,
+			       frameContext.agc.gainCode);
+}
+
+/*
+ * And the same value for a statistics buffer, which is not a frame's.  The
+ * grids are metered from whichever frame the hardware last completed rather
+ * than from the one being prepared, so what indexes an estimate made from them
+ * is the exposure the loop is currently holding.
+ */
+inline double brightnessValue(const IPAContext &context)
+{
+	return brightnessValue(context, context.activeState.agc.exposure,
+			       context.activeState.agc.gainCode);
 }
 
 } /* namespace ipa::exynos_becore */

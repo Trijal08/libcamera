@@ -105,25 +105,35 @@ algorithms:
       awb_luma_window: [ 0, 65535 ]
       awb_diff_coring: 0
 
-  # Auto white balance: grey world over the front end's grid, which
-  # is metered *before* the gains, so what it reports is the
-  # illuminant itself rather than a residual error in a correction.
+  # Auto white balance: a search along the calibrated illuminant
+  # locus for the temperature that makes the most of the frame
+  # neutral, over the front end's grid -- which is metered *before*
+  # the gains, so a candidate is tested against what the sensor saw
+  # rather than against a residual error in a correction.
   #
   # `locus` is the calibrated illuminant locus: the raw R/G and B/G a
   # neutral surface produces under each colour temperature, warmest
-  # first.  Projecting the measured chromaticity onto this polyline
-  # is what turns it into the colour temperature the matrices below
-  # are indexed by, and it is why libipa's own AwbGrey is not used --
+  # first.  It is both what the search walks and what indexes the
+  # matrices below, and it is why libipa's own AwbGrey is not used --
   # its estimateCCT() is a generic matrix and McCamy's cubic, which
   # on this sensor's locus returns a *negative* temperature above
   # 7500 K.
   #
   # The two ends are table clamps rather than measurements -- 1500 K
-  # sits at grid index -1 and 15000 K at 443 of 449 -- so a
-  # projection landing on either says only 'past the calibrated
-  # range'.
+  # sits at grid index -1 and 15000 K at 443 of 449 -- so an estimate
+  # landing on either says only 'past the calibrated range', and the
+  # priors below bound the search accordingly.
+  #
+  # `deltaLimit` is the squared colour error at which one region
+  # stops voting.  A blue sky is blue under every candidate, so past
+  # this it contributes the same constant to all of them and chooses
+  # between none -- which is what lets a frame of mostly sky be
+  # metered at all.  `minUsableFraction` drops a region whose cell
+  # was mostly clipped or mostly black, the only other gate.
   - Awb:
       damping: 0.5
+      deltaLimit: 0.2
+      minUsableFraction: 0.5
       locus:
         - cct: 1500
           chromaticity: [ 1.446131, 0.040185 ]
@@ -145,6 +155,27 @@ algorithms:
           chromaticity: [ 0.368110, 1.618897 ]
         - cct: 15000
           chromaticity: [ 0.361441, 3.340830 ]
+
+      # How likely each illuminant is at each scene brightness, in
+      # the same stops the matrix table below is indexed by.
+      #
+      # Derived from that table rather than chosen: the temperatures
+      # a manufacturer ships a matrix for at a brightness are the
+      # ones it expects to meet there, and its brightest band carries
+      # daylight regions only.  So what this rules out is tungsten in
+      # daylight, plus both ends of the locus that were never
+      # calibrated.  It does not rule out a blue sky -- nothing here
+      # can, and it is `deltaLimit` above that stops one voting.
+      priors:
+        - bv: -13.25
+          cct:         [ 2254, 2300, 7500, 7650 ]
+          probability: [ 0.01, 1, 1, 0.01 ]
+        - bv: 7.0625
+          cct:         [ 2254, 2300, 7500, 7650 ]
+          probability: [ 0.01, 1, 1, 0.01 ]
+        - bv: 10.9688
+          cct:         [ 4410, 4500, 7500, 7650 ]
+          probability: [ 0.01, 1, 1, 0.01 ]
 
   # The colour correction matrices, as a table over scene brightness
   # and colour temperature.
