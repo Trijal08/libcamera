@@ -48,7 +48,14 @@ private:
 	static constexpr unsigned int kLevels = EXYNOS_BECORE_LTM_GRID_LEVELS;
 	static constexpr unsigned int kColumns = EXYNOS_BECORE_LTM_GRID_COLUMNS;
 	static constexpr unsigned int kRows = EXYNOS_BECORE_LTM_GRID_ROWS;
+	/*
+	 * **Points, not cells** -- 32 x 24 x 8, one per (cell, level) pair.
+	 * The number of *cells* is kCellCount below, and confusing the two is
+	 * a 6,144-against-768 error that indexes eight times past the end of
+	 * the grid.
+	 */
 	static constexpr unsigned int kCells = EXYNOS_BECORE_LTM_GRID_POINTS;
+	static constexpr unsigned int kCellCount = kColumns * kRows;
 	/* Samples of the guide curve reduce() interpolates nothing between. */
 	static constexpr unsigned int kGuideTable = 1024;
 	/* Bins of the local histogram each cell's curve comes out of. */
@@ -60,6 +67,8 @@ private:
 		EXYNOS_ISPFE_RGB_SCALER_TAPS;
 	/* Half-steps, so a level's slope is a chord across its own interval. */
 	static constexpr unsigned int kSamples = 2 * kLevels - 1;
+	/* How far the grid's smoothing pass reaches, in cells either side. */
+	static constexpr int kSmoothRadius = 2;
 
 	int readCurve(const ValueNode &node, const char *what, unsigned int points,
 		      unsigned int one, uint16_t *out);
@@ -120,6 +129,8 @@ private:
 	unsigned int filterWidth_ = 0;
 	unsigned int filterHeight_ = 0;
 	bool filterSent_ = false;
+	/* Whether the three blocks have been handed back to the driver. */
+	bool disabled_ = false;
 
 	double fullScale_ = 32727.0;
 	double strength_ = 0.5;
@@ -127,6 +138,13 @@ private:
 	double maxGain_ = 1.6;
 	double filter_ = 0.35;
 	double guideExponent_ = 0.5;
+	/*
+	 * How far each cell's curve is pulled toward the frame's own, and
+	 * whether the grid is then smoothed across cells.  Together they are
+	 * what stops a flat surface banding at the cell pitch; see global().
+	 */
+	double anchor_ = 0.5;
+	bool smoothing_ = true;
 	bool enabled_ = true;
 	bool gridEnabled_ = true;
 	bool testPattern_ = false;
