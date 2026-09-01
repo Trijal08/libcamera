@@ -87,16 +87,19 @@ public:
 /*
  * The front end has a parameters node of its own, with its own block numbering
  * -- two nodes on one media device, and the block type is only unique within a
- * buffer. Two block types: the white balance gains, which are applied before
+ * buffer. Four block types: the white balance gains, which are applied before
  * the front end meters, so they are both what balances the picture and what
- * the statistics are measured through; and the lens shading grid, which is the
- * only stage in the graph that corrects shading and is upstream of those same
- * statistics.
+ * the statistics are measured through; the metering thresholds; the lens
+ * shading grid, which is the only stage in the graph that corrects shading and
+ * is upstream of those same statistics; and the linear-RGB scaler's resampling
+ * filter, which is the one thing about the thumbnail the driver cannot state
+ * for itself.
  */
 enum class ISPFEBlocks : uint16_t {
 	WhiteBalance,
 	Metering,
 	LensShading,
+	RgbScaler,
 };
 
 namespace details {
@@ -124,6 +127,13 @@ struct ispfe_block_type<ISPFEBlocks::LensShading> {
 	using type = struct exynos_ispfe_params_lens_shading;
 	static constexpr exynos_ispfe_params_block_type blockType =
 		exynos_ispfe_params_block_type::EXYNOS_ISPFE_PARAM_BLOCK_LENS_SHADING;
+};
+
+template<>
+struct ispfe_block_type<ISPFEBlocks::RgbScaler> {
+	using type = struct exynos_ispfe_params_rgb_scaler;
+	static constexpr exynos_ispfe_params_block_type blockType =
+		exynos_ispfe_params_block_type::EXYNOS_ISPFE_PARAM_BLOCK_RGB_SCALER;
 };
 
 struct ispfe_param_traits {
