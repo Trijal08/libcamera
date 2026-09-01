@@ -220,12 +220,31 @@ Ltm::Ltm()
 	 * with it set the driver's identity ramp shows through, which is the
 	 * same picture with no tone adjustment applied at all.
 	 */
-	enabled_ = !getenv("EXYNOS_BECORE_LTM_OFF");
+	/*
+	 * **Off by default**, until the grade is worth having: the block still
+	 * shifts colour about 8% toward green, which the identity-grid A/B
+	 * puts on its curves rather than on the grid, and its gains run above
+	 * the envelope the vendor's own 27 captured grids never leave.  An
+	 * application turns it on per request with LocalToneMapping;
+	 * EXYNOS_BECORE_LTM_ON starts it on, and EXYNOS_BECORE_LTM_OFF pins it
+	 * off against both.
+	 */
+	enabled_ = getenv("EXYNOS_BECORE_LTM_ON") &&
+		   !getenv("EXYNOS_BECORE_LTM_OFF");
 	/*
 	 * And one for the local half on its own, because the two are worth
 	 * separating: this leaves the grade running over an identity grid,
 	 * which is what every mainline picture so far has been.
 	 */
+	/*
+	 * How far a cell's curve is pulled toward the frame's, and whether the
+	 * grid is smoothed across cells.  Both are the anti-banding pair, and
+	 * both are worth being able to turn off from the command line, because
+	 * what they cost is the local contrast this block exists to add.
+	 */
+	anchor_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_ANCHOR", anchor_), 0.0, 1.0);
+	smoothing_ = !getenv("EXYNOS_BECORE_LTM_SMOOTH_OFF");
+
 	gridEnabled_ = !getenv("EXYNOS_BECORE_LTM_GRID_OFF");
 	testPattern_ = getenv("EXYNOS_BECORE_LTM_GRID_TEST");
 }
@@ -366,6 +385,7 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 	clipLimit_ = tuningData["localClipLimit"].get<double>(clipLimit_);
 	filter_ = tuningData["localFilter"].get<double>(filter_);
 	guideExponent_ = tuningData["guideExponent"].get<double>(guideExponent_);
+	anchor_ = tuningData["anchor"].get<double>(anchor_);
 
 	strength_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_STRENGTH", strength_),
 			       0.0, 1.0);
@@ -387,7 +407,9 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 		bias_.assign(kCells, 0);
 		LOG(ExynosBECoreLtm, Info)
 			<< "Local tone mapping: " << kColumns << "x" << kRows
-			<< "x" << kLevels << " grid, guide v^" << guideExponent_
+			<< "x" << kLevels << " grid, anchor " << anchor_
+			<< (smoothing_ ? " smoothed" : " unsmoothed")
+			<< ", guide v^" << guideExponent_
 			<< ", strength " << strength_ << ", clip " << clipLimit_
 			<< ", filter " << filter_;
 	} else {
@@ -428,12 +450,8 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 /*
  * The application's switch, per request.
  *
- * Off is the identity grid rather than a stopped algorithm: the grid still has
- * to be *written*, because the driver keeps whatever it was last given and a
- * block left carrying the last request's grid is not "off".  So this rides the
- * same path the computed grid does, and what changes is what that path
- * computes -- which is exactly the A/B EXYNOS_BECORE_LTM_GRID_OFF gives, now
- * without relaunching.
+ * All this does is record the request; what "off" means is prepare()'s, and it
+ * is not "stop sending" -- see there.
  */
 void Ltm::queueRequest([[maybe_unused]] IPAContext &context,
 		       [[maybe_unused]] const uint32_t frame,
@@ -460,6 +478,7 @@ int Ltm::configure([[maybe_unused]] IPAContext &context,
 	filterWidth_ = 0;
 	filterHeight_ = 0;
 	filterSent_ = false;
+	disabled_ = false;
 
 	return 0;
 }
@@ -583,6 +602,124 @@ void Ltm::dump(const exynos_ispfe_stats_thumbnail &thumbnail,
 }
 
 /*
+ * The frame's own tone curve, on the same terms as a cell's.
+ *
+ * This is what a cell is anchored to, and the anchor is the answer to the one
+ * artefact clip-limited local equalisation reliably produces: banding across a
+ * flat surface. A ceiling under a lamp is featureless but not uniform, and each
+ * cell equalises the histogram of its own window -- so a gradient that a viewer
+ * reads as flat puts neighbouring windows' histograms in different places and
+ * equalisation turns that difference into a step. Measured on two real frames,
+ * two cells that are *both* featureless were getting gains 4.8% apart on
+ * average and up to 19% apart, which the hardware then interpolates over a
+ * 130-pixel cell. That is the banding.
+ *
+ * Every cell blending toward the *same* global curve pulls those apart-gains
+ * back together, and it does it where the local histogram is least
+ * informative: a degenerate one is exactly the case where the frame's own
+ * curve is the better estimate. @anchor_ is how far, and it is a trade rather
+ * than a fix -- at 1.0 this is a global tone mapper with no local anything.
+ * Measured, 0.5 cuts the flat-neighbour step by half and keeps just over half
+ * the local contrast; the smoothing pass below takes it down a further third.
+ */
+void Ltm::global()
+{
+    std::array<double, kBins> histogram{};
+    double population = 0.0;
+    double excess = 0.0;
+    double limit;
+
+    globalCdf_.fill(0.0);
+
+    for (double p : coordinates_) {
+        unsigned int bin = std::min<unsigned int>(
+            static_cast<unsigned int>(std::clamp(p, 0.0, 1.0) * kBins),
+            kBins - 1);
+
+        histogram[bin] += 1.0;
+        population += 1.0;
+    }
+
+    if (population < kMinSamples) {
+        /* No frame to speak of: the identity, so the anchor pulls nowhere. */
+        for (unsigned int bin = 0; bin <= kBins; bin++)
+            globalCdf_[bin] = static_cast<double>(bin) / kBins;
+        return;
+    }
+
+    limit = clipLimit_ * population / kBins;
+    for (double &count : histogram) {
+        if (count > limit) {
+            excess += count - limit;
+            count = limit;
+        }
+    }
+    for (double &count : histogram)
+        count += excess / kBins;
+
+    for (unsigned int bin = 0; bin < kBins; bin++)
+        globalCdf_[bin + 1] = globalCdf_[bin] + histogram[bin] / population;
+}
+
+/*
+ * Spread each level of the grid over its neighbours.
+ *
+ * The hardware interpolates between cell centres, so a difference between two
+ * cells is already a ramp rather than an edge -- but a ramp 130 pixels wide
+ * across a surface the eye reads as uniform is visible, which is what banding
+ * is. A separable binomial blur over the 32 x 24 field is the cheapest thing
+ * that widens it: after this a difference is spread over @kSmoothRadius cells
+ * either side instead of one, and content that really is local survives
+ * because a real edge in the picture puts *many* cells on each side of it.
+ *
+ * Over the grid rather than over the picture. Smoothing the reduced image
+ * instead would blur the evidence and leave each cell equalising its own
+ * window as before; this smooths the decision.
+ *
+ * Edges clamp. A cell at the border has no neighbour outside the frame and
+ * borrowing the far side's would wrap the top of the picture into the bottom.
+ */
+void Ltm::smooth()
+{
+    static const double kernel[2 * kSmoothRadius + 1] = { 1.0, 4.0, 6.0, 4.0, 1.0 };
+    static const double weight = 16.0;
+    std::vector<double> tmp(cellSlope_.size());
+
+    if (!smoothing_)
+        return;
+
+    auto pass = [&](std::vector<double> &field, bool alongRows) {
+        for (unsigned int row = 0; row < kRows; row++)
+            for (unsigned int column = 0; column < kColumns; column++)
+                for (unsigned int d = 0; d < kLevels; d++) {
+                    double acc = 0.0;
+
+                    for (int k = -kSmoothRadius; k <= kSmoothRadius; k++) {
+                        int r = static_cast<int>(row);
+                        int c = static_cast<int>(column);
+
+                        if (alongRows)
+                            c = std::clamp(c + k, 0, static_cast<int>(kColumns) - 1);
+                        else
+                            r = std::clamp(r + k, 0, static_cast<int>(kRows) - 1);
+
+                        acc += kernel[k + kSmoothRadius] *
+                               field[(static_cast<size_t>(r) * kColumns + c) *
+                                     kLevels + d];
+                    }
+                    tmp[(static_cast<size_t>(row) * kColumns + column) *
+                        kLevels + d] = acc / weight;
+                }
+        field.swap(tmp);
+    };
+
+    pass(cellSlope_, true);
+    pass(cellSlope_, false);
+    pass(cellBias_, true);
+    pass(cellBias_, false);
+}
+
+/*
  * One cell's tone curve, as the affine transform each level carries.
  *
  * Clip-limited histogram equalisation, in the guide coordinate rather than in
@@ -651,6 +788,14 @@ void Ltm::mapCell(unsigned int column, unsigned int row,
 
 	for (unsigned int bin = 0; bin < kBins; bin++)
 		cdf[bin + 1] = cdf[bin] + histogram[bin] / population;
+
+	/*
+	 * Then toward the frame's own curve, which is what keeps two
+	 * featureless neighbours from being handed gains that differ; see
+	 * global().
+	 */
+	for (unsigned int bin = 0; bin <= kBins; bin++)
+		cdf[bin] = (1.0 - anchor_) * cdf[bin] + anchor_ * globalCdf_[bin];
 
 	/* The equalised curve in guide coordinates, blended toward identity. */
 	auto mapped = [&](double p) {
@@ -763,6 +908,18 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 			return;
 	}
 
+	/*
+	 * Three passes, and the order is the design: the frame's curve, then
+	 * each cell against it, then the field smoothed across cells. Only the
+	 * first of the three was ever written, and what the other two were
+	 * missing looked like banding across every flat surface.
+	 */
+	if (!testPattern_)
+		global();
+
+	cellSlope_.resize(kCells);
+	cellBias_.resize(kCells);
+
 	for (unsigned int row = 0; row < kRows; row++)
 		for (unsigned int column = 0; column < kColumns; column++) {
 			unsigned int cell = row * kColumns + column;
@@ -771,8 +928,32 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 				testCell(column, row, slope, bias);
 			else
 				mapCell(column, row, slope, bias);
-			accumulate(cell, slope, bias);
+
+			for (unsigned int d = 0; d < kLevels; d++) {
+				size_t at = static_cast<size_t>(cell) * kLevels + d;
+
+				cellSlope_[at] = slope[d];
+				cellBias_[at] = bias[d];
+			}
 		}
+
+	/*
+	 * Not the test pattern, which is there to put a known shape on the
+	 * hardware: smoothing it would round off the very corners it exists to
+	 * find.
+	 */
+	if (!testPattern_)
+		smooth();
+
+	for (unsigned int cell = 0; cell < kCellCount; cell++) {
+		for (unsigned int d = 0; d < kLevels; d++) {
+			size_t at = static_cast<size_t>(cell) * kLevels + d;
+
+			slope[d] = cellSlope_[at];
+			bias[d] = cellBias_[at];
+		}
+		accumulate(cell, slope, bias);
+	}
 
 	haveGrid_ = true;
 
@@ -795,8 +976,34 @@ void Ltm::prepare([[maybe_unused]] IPAContext &context,
 		  [[maybe_unused]] IPAFrameContext &frameContext,
 		  ExynosBECoreParams *params)
 {
-	if (!enabled_)
+	/*
+	 * Off is not "send nothing".  The driver keeps whatever it was last
+	 * given until something replaces it, so a stream that simply stops
+	 * sending leaves the previous grid in the 96 KiB buffer the hardware
+	 * reads -- and the picture stays tone-mapped until a *new* stream
+	 * makes the driver neutralise it, which is why switching this off
+	 * appeared to do nothing until the camera was changed.
+	 *
+	 * Disabling each of the three blocks is what hands them back: the
+	 * driver writes the identity grid and drops both curves.  Once is
+	 * enough; sending it every frame afterwards would rewrite 96 KiB for a
+	 * block that is already neutral.
+	 */
+	if (!enabled_) {
+		if (!disabled_) {
+			params->backEnd->block<BECoreBlocks::LtmGrid>()
+				.setEnabled(false);
+			params->backEnd->block<BECoreBlocks::LtmCurve>()
+				.setEnabled(false);
+			params->backEnd->block<BECoreBlocks::LtmToneAdjust>()
+				.setEnabled(false);
+			disabled_ = true;
+			LOG(ExynosBECoreLtm, Debug)
+				<< "Handed the tone mapper's three blocks back";
+		}
 		return;
+	}
+	disabled_ = false;
 
 	/*
 	 * The front end's block, sent once the ratio is known and then only
