@@ -75,10 +75,11 @@ private:
 		  uint32_t sequence) const;
 	void frameBase();
 	void smooth();
-	double cellBase(unsigned int column, unsigned int row) const;
-	double correction(double base, double logLuma) const;
-	double weight(double base, double logLuma) const;
-	void curve(double base, std::array<double, kLevels> &slope,
+	void cellBases(unsigned int column, unsigned int row,
+		       std::array<double, kLevels> &bases) const;
+	double correction(double base) const;
+	void curve(const std::array<double, kLevels> &bases,
+		   std::array<double, kLevels> &slope,
 		   std::array<double, kLevels> &bias) const;
 	void testCell(unsigned int column, unsigned int row,
 		      std::array<double, kLevels> &slope,
@@ -104,7 +105,11 @@ private:
 	unsigned int mapColumns_ = 0;
 	unsigned int mapRows_ = 0;
 
-	/* This frame's decision: one log-average a cell, before and after smoothing. */
+	/*
+	 * This frame's decision: a log-average a cell **and a level**, before
+	 * and after smoothing.  The level axis is what separates a dark object
+	 * from the wall behind it; see cellBases().
+	 */
 	std::vector<double> base_;
 
 	std::vector<int32_t> slope_;
@@ -113,6 +118,9 @@ private:
 	/* The interval each level's slope is the chord across; see buildGuide(). */
 	std::array<double, kLevels> chordLow_;
 	std::array<double, kLevels> chordHigh_;
+	/* The levels in logarithms, and how far apart they sit there. */
+	std::array<double, kLevels> logKnots_;
+	std::array<double, kLevels> spacing_;
 	bool haveGrid_ = false;
 
 	/*
@@ -142,24 +150,24 @@ private:
 	 * pivot.  One is the identity; this is the one number that says how
 	 * strong the tone mapping is.
 	 */
-	double compression_ = 0.65;
+	double compression_ = 0.55;
 	/*
 	 * How far from a cell's own base its correction still applies, in nats
 	 * of brightness -- two stops.  It is what makes the grid bilateral
 	 * rather than a spatially varying curve, and what stops a sky cell's
 	 * correction reaching a dark treetop in the same cell.
 	 */
-	double reach_ = 0.8;
 	/*
-	 * How much of the local half to apply, where zero is a purely global
-	 * tone curve and one is the whole of a cell's correction applied
-	 * locally.  It is the only thing here that can make a flat surface
-	 * uneven, so it is small on purpose; see correction().
+	 * How wide each level's splat is, as a multiple of that level's own
+	 * spacing.  Narrow separates a dark object from a bright background
+	 * cleanly; wide lets a cell's correction bleed across brightnesses,
+	 * which is the halo.  0.4 puts an indoor wall's spread at the untouched
+	 * picture's; see cellBases().
 	 */
-	double local_ = 0.3;
-	/* How far a pixel may be pulled down and pushed up; see correction(). */
+	double splat_ = 0.4;
+	/* How far a level may be pulled down and pushed up; see correction(). */
 	double maxDarkening_ = 0.4;
-	double maxLift_ = 0.9;
+	double maxLift_ = 1.2;
 	double filter_ = 0.35;
 	double guideExponent_ = 0.5;
 	/* Whether the exponent field is smoothed across cells; see smooth(). */

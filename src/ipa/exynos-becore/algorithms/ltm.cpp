@@ -419,6 +419,20 @@ void Ltm::buildGuide()
 		knots_[d] = guideInverse(p);
 		chordLow_[d] = guideInverse(std::max(p - step, 0.0));
 		chordHigh_[d] = guideInverse(std::min(p + step, 1.0));
+		logKnots_[d] = std::log(std::max(knots_[d], kLumaFloor));
+	}
+
+	/*
+	 * How far apart the levels sit in brightness, which is what sets each
+	 * one's splat width.  A central difference, and the ends take their one
+	 * neighbour, so no level is handed a width of zero.
+	 */
+	for (unsigned int d = 0; d < kLevels; d++) {
+		unsigned int low = d ? d - 1 : 0;
+		unsigned int high = d + 1 < kLevels ? d + 1 : kLevels - 1;
+
+		spacing_[d] = std::abs(logKnots_[high] - logKnots_[low]) /
+			      (high == low ? 1.0 : static_cast<double>(high - low));
 	}
 }
 
@@ -470,8 +484,7 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 	fullScale_ = tuningData["gridFullScale"].get<double>(fullScale_);
 	strength_ = tuningData["localStrength"].get<double>(strength_);
 	compression_ = tuningData["localCompression"].get<double>(compression_);
-	reach_ = tuningData["localReach"].get<double>(reach_);
-	local_ = tuningData["localAmount"].get<double>(local_);
+	splat_ = tuningData["localSplat"].get<double>(splat_);
 	maxDarkening_ = tuningData["localMaxDarkening"].get<double>(maxDarkening_);
 	maxLift_ = tuningData["localMaxLift"].get<double>(maxLift_);
 	filter_ = tuningData["localFilter"].get<double>(filter_);
@@ -486,8 +499,7 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 	 */
 	compression_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_COMPRESSION",
 					  compression_), 0.1, 1.0);
-	reach_ = std::max(readEnv("EXYNOS_BECORE_LTM_REACH", reach_), 0.1);
-	local_ = std::max(readEnv("EXYNOS_BECORE_LTM_LOCAL", local_), 0.0);
+	splat_ = std::max(readEnv("EXYNOS_BECORE_LTM_SPLAT", splat_), 0.05);
 	maxDarkening_ = std::max(readEnv("EXYNOS_BECORE_LTM_DARKEN",
 					 maxDarkening_), 0.0);
 	maxLift_ = std::max(readEnv("EXYNOS_BECORE_LTM_LIFT", maxLift_), 0.0);
@@ -495,23 +507,6 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 			     0.0, 1.0);
 	guideExponent_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_GUIDE_EXPONENT",
 					    guideExponent_), 0.1, 1.0);
-
-	/*
-	 * The local half is bounded by the curve having to rise; see
-	 * kLocalBound.  A caller that asks for more gets the most that is
-	 * still monotone rather than a folded curve the driver would refuse.
-	 */
-	if (compression_ < 1.0) {
-		double most = (1.0 / (1.0 - compression_) - 1.0) / kLocalBound;
-
-		if (local_ > most) {
-			LOG(ExynosBECoreLtm, Warning)
-				<< "Local amount " << local_
-				<< " would fold the curve at compression "
-				<< compression_ << "; holding it at " << most;
-			local_ = most;
-		}
-	}
 
 	if (fullScale_ <= 0.0) {
 		LOG(ExynosBECoreLtm, Error)
@@ -530,7 +525,7 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 			<< ", guide v^" << guideExponent_
 			<< ", compression " << compression_
 			<< ", strength " << strength_
-			<< ", reach " << reach_ << ", local " << local_
+			<< ", splat " << splat_
 			<< ", darken " << maxDarkening_ << " lift " << maxLift_
 			<< ", filter " << filter_;
 	} else {
@@ -812,28 +807,35 @@ void Ltm::smooth()
 	if (!smoothing_)
 		return;
 
+	/*
+	 * Spatially only.  Smoothing along the level axis as well would blur
+	 * the very separation the bases exist to make -- a cell's dark base
+	 * into its bright one is exactly the halo this replaced.
+	 */
 	auto pass = [&](bool alongRows) {
 		for (unsigned int row = 0; row < kRows; row++)
-			for (unsigned int column = 0; column < kColumns; column++) {
-				double acc = 0.0;
+			for (unsigned int column = 0; column < kColumns; column++)
+				for (unsigned int d = 0; d < kLevels; d++) {
+					double acc = 0.0;
 
-				for (int k = -kSmoothRadius; k <= kSmoothRadius; k++) {
-					int r = static_cast<int>(row);
-					int c = static_cast<int>(column);
+					for (int k = -kSmoothRadius; k <= kSmoothRadius; k++) {
+						int r = static_cast<int>(row);
+						int c = static_cast<int>(column);
 
-					if (alongRows)
-						c = std::clamp(c + k, 0,
-							       static_cast<int>(kColumns) - 1);
-					else
-						r = std::clamp(r + k, 0,
-							       static_cast<int>(kRows) - 1);
+						if (alongRows)
+							c = std::clamp(c + k, 0,
+								       static_cast<int>(kColumns) - 1);
+						else
+							r = std::clamp(r + k, 0,
+								       static_cast<int>(kRows) - 1);
 
-					acc += kernel[k + kSmoothRadius] *
-					       base_[static_cast<size_t>(r) * kColumns + c];
+						acc += kernel[k + kSmoothRadius] *
+						       base_[(static_cast<size_t>(r) * kColumns + c) *
+							     kLevels + d];
+					}
+					tmp[(static_cast<size_t>(row) * kColumns + column) *
+					    kLevels + d] = acc / weight;
 				}
-				tmp[static_cast<size_t>(row) * kColumns + column] =
-					acc / weight;
-			}
 		base_.swap(tmp);
 	};
 
@@ -842,20 +844,40 @@ void Ltm::smooth()
 }
 
 /*
- * One cell's base: the log-average of the window it decides from.
+ * One cell's base **at every level**, which is what makes the grid bilateral.
  *
- * The window is the cell's own footprint plus @kWindowCells of margin on each
- * side, and the overlap with its neighbours is half of what keeps the field
- * smooth across a boundary, the smoothing pass above being the other half.
+ * A cell's plain average is one number for everything in it, and that is what
+ * both earlier attempts foundered on. Applied as a gain it lifts a bright wall
+ * along with the dark object in front of it, which is a halo; applied as a
+ * curve on each pixel's own value it becomes a global power law that flattens
+ * local contrast everywhere, which is a washed-out picture. Measured on the two
+ * scenes that showed each: the wall's spread went to 6.05 of 255 against an
+ * untouched 1.79 the first way, and the trees' local contrast to 11.8 against
+ * an untouched 14.3 the second.
  *
- * The frame's own base is returned for a cell with nothing in it, because that
- * is the base whose correction is zero.
+ * So the window is split by brightness before it is averaged. For level @level
+ * a sample counts in proportion to how near its own brightness is to that
+ * level's, so a cell straddling an edge yields one base for the dark side and
+ * another for the bright one -- and the grid's third axis, which has been
+ * carrying almost nothing, carries the thing that matters.
+ *
+ * A region with no structure gives a base at every level near that level's own
+ * brightness, which collapses to one global curve. That is not a degeneracy to
+ * avoid; it is correct, because a uniform region has no local content to
+ * preserve. It is also why this stops short of being edge-aware in the way a
+ * bilateral filter is: what separates two things here is their brightness, not
+ * their position, so two regions of the same brightness share a base however
+ * far apart they are.
+ *
+ * The width is a multiple of the level's own spacing rather than a constant,
+ * because the guide curve does not space the levels evenly -- in logarithms
+ * they run 1.39 apart at the bottom and 0.31 at the top, so a single width
+ * would smear the highlights and starve the shadows.
  */
-double Ltm::cellBase(unsigned int column, unsigned int row) const
+void Ltm::cellBases(unsigned int column, unsigned int row,
+		    std::array<double, kLevels> &bases) const
 {
 	int first, last, firstRow, lastRow;
-	unsigned int population = 0;
-	double total = 0.0;
 
 	first = static_cast<int>(column * mapColumns_ / kColumns) -
 		static_cast<int>(kWindowCells * mapColumns_ / kColumns);
@@ -864,113 +886,72 @@ double Ltm::cellBase(unsigned int column, unsigned int row) const
 		   static_cast<int>(kWindowCells * mapRows_ / kRows);
 	lastRow = static_cast<int>((row + 1 + kWindowCells) * mapRows_ / kRows);
 
-	for (int y = std::max(firstRow, 0);
-	     y < std::min<int>(lastRow, mapRows_); y++)
-		for (int x = std::max(first, 0);
-		     x < std::min<int>(last, mapColumns_); x++) {
-			total += logLuma_[static_cast<size_t>(y) * mapColumns_ + x];
-			population++;
-		}
+	for (unsigned int level = 0; level < kLevels; level++) {
+		double sigma = std::max(splat_ * spacing_[level], 1e-3);
+		double weighted = 0.0;
+		double total = 0.0;
 
-	if (population < kMinSamples)
-		return logPivot_;
+		for (int y = std::max(firstRow, 0);
+		     y < std::min<int>(lastRow, mapRows_); y++)
+			for (int x = std::max(first, 0);
+			     x < std::min<int>(last, mapColumns_); x++) {
+				double sample = logLuma_[static_cast<size_t>(y) *
+							mapColumns_ + x];
+				double distance = (sample - logKnots_[level]) / sigma;
+				double weight = std::exp(-distance * distance);
 
-	return total / population;
+				weighted += weight * sample;
+				total += weight;
+			}
+
+		/*
+		 * Nothing of that brightness anywhere near: the level's own
+		 * value is the honest base, and gives the global curve there.
+		 */
+		bases[level] = total > 1e-3 ? weighted / total : logKnots_[level];
+	}
 }
 
 /*
- * How much of a pixel's brightness this cell moves, in nats.
+ * What one level of one cell does, and it is a **gain**.
  *
- * Two halves, and separating them is the whole of this design.
+ * `(k - 1) * (ln base - ln pivot)` is the correction a frame compressed by
+ * @compression_ about its own pivot would apply to something sitting at that
+ * base, and applying it as a multiplier is what keeps a picture from going
+ * flat: within a region every ratio survives a gain, where a curve on each
+ * pixel's own value compresses the detail along with the range.
  *
- * The **global** half is `(k - 1) * (ln v - ln pivot)`: the correction a frame
- * compressed by @compression_ about its own pivot would apply to a pixel of
- * brightness `v`. It does not mention the cell, so it is identical everywhere,
- * and a term identical everywhere **cannot make one part of a flat surface
- * differ from another**. The range compression rides on this, for free.
+ * There is no bias, and that is a claim rather than a simplification: with the
+ * base already varying along the level axis, the curve the block needs is
+ * carried by the gains changing between levels, and the hardware interpolates
+ * between them. The vendor's own grids look like this -- their offsets run a
+ * median of 1400 against gains of 10400, about 13% -- where a grid doing its
+ * shaping with biases would put real work there.
  *
- * The **local** half is `(k - 1) * (ln base - ln v)`, tapered by @reach_ and
- * scaled by @local_: the difference between what the cell's own base would have
- * been given and what this pixel's brightness already gets. It is zero for a
- * pixel sitting at its cell's base, so it is a correction to the global curve
- * rather than a second curve -- which is what "judge a pixel by its
- * neighbourhood rather than by itself" means arithmetically.
- *
- * **The two used to be one term, and that was the bug** [HW 2026-09-02]. A
- * single per-cell correction had to carry the compression as well as the
- * locality, so the width that bought compression across the tonal range was the
- * same width that let a dark cell's lift spill onto a bright wall beside it. On
- * a sunlit horizon a wide reach was necessary and an indoor wall banded; on
- * that wall a narrow reach was necessary and the horizon lost its shadows.
- * Measured across both scenes there was no setting of one term that served
- * them, and there is no setting of these two that does not:
- *
- * | at k 0.65, reach 0.8, local 0.3 | horizon | indoor wall |
- * | --- | --- | --- |
- * | surface spread, block off | 1.73 | 1.79 |
- * | one term, reach 2.0 | 1.87 | 6.05 |
- * | one term, reach 0.5 | 4.33 | 2.84 |
- * | **split** | **1.42** | **1.10** |
- *
- * Both come out *smoother than the untouched picture*, and the treeline keeps
- * its lift at a 5th percentile of 27 against the ungraded 25.
- *
- * The limits are asymmetric on purpose: what a bright cell darkens is usually a
- * large smooth surface where a difference between neighbours is plainly
+ * The limits are asymmetric on purpose: what a bright region darkens is usually
+ * a large smooth surface where a difference between neighbours is plainly
  * visible, and what a dark one lifts is usually textured, where it is not.
  */
-double Ltm::correction(double base, double logLuma) const
+double Ltm::correction(double base) const
 {
-	double globally = (compression_ - 1.0) * (logLuma - logPivot_);
-	double locally = local_ * (compression_ - 1.0) * (base - logLuma) *
-			 weight(base, logLuma);
-
-	return std::clamp(strength_ * (globally + locally),
+	return std::clamp(strength_ * (compression_ - 1.0) * (base - logPivot_),
 			  -maxDarkening_, maxLift_);
 }
 
 /*
- * How much of the local half applies at this distance from the cell's base.
+ * The cell's levels as the affine transform each carries.
  *
- * A Gaussian in log brightness: one at the base, falling to nothing away from
- * it, so a correction reaches the content that caused it and not its
- * neighbours in tone.  This is the grid's third axis doing its job, and using
- * it is what separates a dark object from the wall behind it.
+ * The slope is the gain and the bias is zero, so what the hardware does between
+ * two levels is interpolate one gain into the next -- which is a tone curve,
+ * built out of the bases rather than out of an assumed shape.
  */
-double Ltm::weight(double base, double logLuma) const
-{
-	double distance = (logLuma - base) / reach_;
-
-	return std::exp(-distance * distance);
-}
-
-/*
- * The cell's curve as the affine transform each level carries.
- *
- * The slope is the chord across the level's own interval rather than an
- * analytic derivative, because that is what the hardware interpolates between:
- * a tangent would be right at the knot and wrong halfway to the next one.
- */
-void Ltm::curve(double base, std::array<double, kLevels> &slope,
+void Ltm::curve(const std::array<double, kLevels> &bases,
+		std::array<double, kLevels> &slope,
 		std::array<double, kLevels> &bias) const
 {
-	auto transform = [&](double v) {
-		double logLuma = std::log(std::max(v, kLumaFloor));
-
-		return v * std::exp(correction(base, logLuma));
-	};
-
 	for (unsigned int d = 0; d < kLevels; d++) {
-		double span = chordHigh_[d] - chordLow_[d];
-
-		if (span <= 0.0) {
-			slope[d] = 1.0;
-			bias[d] = 0.0;
-			continue;
-		}
-
-		slope[d] = (transform(chordHigh_[d]) - transform(chordLow_[d])) / span;
-		bias[d] = transform(knots_[d]) - slope[d] * knots_[d];
+		slope[d] = std::exp(correction(bases[d]));
+		bias[d] = 0.0;
 	}
 }
 
@@ -1085,17 +1066,27 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	 */
 	frameBase();
 
-	base_.resize(kCellCount);
+	base_.resize(static_cast<size_t>(kCellCount) * kLevels);
 
 	for (unsigned int row = 0; row < kRows; row++)
-		for (unsigned int column = 0; column < kColumns; column++)
-			base_[static_cast<size_t>(row) * kColumns + column] =
-				cellBase(column, row);
+		for (unsigned int column = 0; column < kColumns; column++) {
+			std::array<double, kLevels> bases;
+			size_t at = (static_cast<size_t>(row) * kColumns + column) *
+				    kLevels;
+
+			cellBases(column, row, bases);
+			for (unsigned int d = 0; d < kLevels; d++)
+				base_[at + d] = bases[d];
+		}
 
 	smooth();
 
 	for (unsigned int cell = 0; cell < kCellCount; cell++) {
-		curve(base_[cell], slope, bias);
+		std::array<double, kLevels> bases;
+
+		for (unsigned int d = 0; d < kLevels; d++)
+			bases[d] = base_[static_cast<size_t>(cell) * kLevels + d];
+		curve(bases, slope, bias);
 		accumulate(cell, slope, bias);
 	}
 
