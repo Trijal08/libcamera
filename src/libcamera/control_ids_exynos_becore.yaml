@@ -20,4 +20,20 @@ controls:
         is the only way to see what it is doing: the difference is local
         contrast, so it is not visible in any single statistic.
 
-        Defaults to enabled.
+        Defaults to disabled.
+
+  - LocalToneMappingCompression:
+      type: float
+      direction: inout
+      description: |
+        How much of the frame's brightness range the local tone mapper keeps,
+        in stops per stop about the frame's own log-average brightness.
+
+        One is the identity: every region is left alone and the block does
+        nothing. Below it each region is moved toward that average -- regions
+        darker than it are lifted, brighter ones pulled down -- so a smaller
+        value is a more strongly compressed picture, with the shadows and the
+        highlights each brought further in. It changes range, not brightness:
+        a region already at the frame's average is untouched at any setting.
+
+        Values outside 0.1 to 1.0 are clamped.
