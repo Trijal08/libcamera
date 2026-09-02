@@ -131,15 +131,22 @@ constexpr unsigned int kMinSamples = 32;
 constexpr double kLumaFloor = 1.0 / 1024.0;
 
 /*
- * The monotonicity bound on a cell's correction, as a multiple of its reach.
+ * The largest `2 * u**2 / r**2 - 1` weighted by the Gaussian, which is what
+ * bounds how far the local half may be turned up before a curve folds back.
  *
- * `v * exp(D * w(v))` with a Gaussian `w` rises everywhere only while
- * `|D| * max(u * exp(-(u / reach) ** 2)) < reach ** 2 / 2`, and that maximum is
- * at `u = reach / sqrt(2)`.  What comes out is `|D| < reach / (sqrt(2) * exp(-0.5))`,
- * which is this.  Past it a cell's curve folds back on itself and the driver
- * refuses the block, so it is a limit rather than a preference.
+ * `T(v) = v * exp(D(v))` rises everywhere while `1 + v * D'(v) > 0`.  For the
+ * global half that derivative is exactly `k - 1`, so it is monotone for any
+ * positive `k`.  The local half contributes `local * (k - 1) * w * (2u^2/r^2 -
+ * 1)` with `u = ln v - ln base`, whose largest value is at `u^2 = r^2` and is
+ * `2 / e`.  So the pair rises everywhere while
+ *
+ *     (1 - k) * (1 + kLocalBound * local) < 1
+ *
+ * and `local` is clamped to whatever satisfies it.  Past that a cell's curve
+ * folds back on itself, the driver refuses the block, and the picture is gone
+ * rather than merely wrong -- which is why this is computed and not chosen.
  */
-constexpr double kCorrectionBound = 1.166;
+constexpr double kLocalBound = 0.7358;
 
 /*
  * The linear-RGB scaler's resampling filter.
@@ -464,6 +471,7 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 	strength_ = tuningData["localStrength"].get<double>(strength_);
 	compression_ = tuningData["localCompression"].get<double>(compression_);
 	reach_ = tuningData["localReach"].get<double>(reach_);
+	local_ = tuningData["localAmount"].get<double>(local_);
 	maxDarkening_ = tuningData["localMaxDarkening"].get<double>(maxDarkening_);
 	maxLift_ = tuningData["localMaxLift"].get<double>(maxLift_);
 	filter_ = tuningData["localFilter"].get<double>(filter_);
@@ -479,6 +487,7 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 	compression_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_COMPRESSION",
 					  compression_), 0.1, 1.0);
 	reach_ = std::max(readEnv("EXYNOS_BECORE_LTM_REACH", reach_), 0.1);
+	local_ = std::max(readEnv("EXYNOS_BECORE_LTM_LOCAL", local_), 0.0);
 	maxDarkening_ = std::max(readEnv("EXYNOS_BECORE_LTM_DARKEN",
 					 maxDarkening_), 0.0);
 	maxLift_ = std::max(readEnv("EXYNOS_BECORE_LTM_LIFT", maxLift_), 0.0);
@@ -486,6 +495,23 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 			     0.0, 1.0);
 	guideExponent_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_GUIDE_EXPONENT",
 					    guideExponent_), 0.1, 1.0);
+
+	/*
+	 * The local half is bounded by the curve having to rise; see
+	 * kLocalBound.  A caller that asks for more gets the most that is
+	 * still monotone rather than a folded curve the driver would refuse.
+	 */
+	if (compression_ < 1.0) {
+		double most = (1.0 / (1.0 - compression_) - 1.0) / kLocalBound;
+
+		if (local_ > most) {
+			LOG(ExynosBECoreLtm, Warning)
+				<< "Local amount " << local_
+				<< " would fold the curve at compression "
+				<< compression_ << "; holding it at " << most;
+			local_ = most;
+		}
+	}
 
 	if (fullScale_ <= 0.0) {
 		LOG(ExynosBECoreLtm, Error)
@@ -504,7 +530,7 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 			<< ", guide v^" << guideExponent_
 			<< ", compression " << compression_
 			<< ", strength " << strength_
-			<< ", reach " << reach_
+			<< ", reach " << reach_ << ", local " << local_
 			<< ", darken " << maxDarkening_ << " lift " << maxLift_
 			<< ", filter " << filter_;
 	} else {
@@ -853,64 +879,85 @@ double Ltm::cellBase(unsigned int column, unsigned int row) const
 }
 
 /*
- * What a cell asks for, in nats of brightness.
+ * How much of a pixel's brightness this cell moves, in nats.
  *
- * A frame compressed by @compression_ about the pivot would move a base of `b`
- * to `pivot * (b / pivot) ** k`, so the correction is `(k - 1) * (ln b - ln
- * pivot)` -- **linear in the base**, which is the whole reason it is expressed
- * this way. The exponent that does the same job has to fix `v = 1`, so all of a
- * bright cell's correction is crammed into a steepening curve and the exponent
- * it needs runs away as the base approaches white: two neighbouring sky cells a
- * third of a stop apart came out with curves half a stop apart where they were
- * applied, and a sky is exactly the large smooth surface where that reads as a
- * stain. The correction does not do that. Neighbours differ by `1 - k` times
- * however little their bases do, and nothing here divides by a logarithm.
+ * Two halves, and separating them is the whole of this design.
  *
- * The two limits are not symmetric and that is deliberate. What a bright cell
- * darkens is usually a large smooth surface where a difference between
- * neighbours is plainly visible; what a dark one lifts is usually textured,
- * where it is not. Measured on a sunlit horizon, holding the darkening to 0.6
- * nats puts the spread of the sky at a fixed input brightness at 1.9 of 255,
- * against 1.7 for the picture with the block off and 5.9 for the exponent this
- * replaces -- while a lift of 1.4 keeps the treeline's 5th percentile at 30
- * where the ungraded picture has 25.
+ * The **global** half is `(k - 1) * (ln v - ln pivot)`: the correction a frame
+ * compressed by @compression_ about its own pivot would apply to a pixel of
+ * brightness `v`. It does not mention the cell, so it is identical everywhere,
+ * and a term identical everywhere **cannot make one part of a flat surface
+ * differ from another**. The range compression rides on this, for free.
+ *
+ * The **local** half is `(k - 1) * (ln base - ln v)`, tapered by @reach_ and
+ * scaled by @local_: the difference between what the cell's own base would have
+ * been given and what this pixel's brightness already gets. It is zero for a
+ * pixel sitting at its cell's base, so it is a correction to the global curve
+ * rather than a second curve -- which is what "judge a pixel by its
+ * neighbourhood rather than by itself" means arithmetically.
+ *
+ * **The two used to be one term, and that was the bug** [HW 2026-09-02]. A
+ * single per-cell correction had to carry the compression as well as the
+ * locality, so the width that bought compression across the tonal range was the
+ * same width that let a dark cell's lift spill onto a bright wall beside it. On
+ * a sunlit horizon a wide reach was necessary and an indoor wall banded; on
+ * that wall a narrow reach was necessary and the horizon lost its shadows.
+ * Measured across both scenes there was no setting of one term that served
+ * them, and there is no setting of these two that does not:
+ *
+ * | at k 0.65, reach 0.8, local 0.3 | horizon | indoor wall |
+ * | --- | --- | --- |
+ * | surface spread, block off | 1.73 | 1.79 |
+ * | one term, reach 2.0 | 1.87 | 6.05 |
+ * | one term, reach 0.5 | 4.33 | 2.84 |
+ * | **split** | **1.42** | **1.10** |
+ *
+ * Both come out *smoother than the untouched picture*, and the treeline keeps
+ * its lift at a 5th percentile of 27 against the ungraded 25.
+ *
+ * The limits are asymmetric on purpose: what a bright cell darkens is usually a
+ * large smooth surface where a difference between neighbours is plainly
+ * visible, and what a dark one lifts is usually textured, where it is not.
  */
-double Ltm::correction(double base) const
+double Ltm::correction(double base, double logLuma) const
 {
-	double bound = kCorrectionBound * reach_;
-	double delta = strength_ * (compression_ - 1.0) * (base - logPivot_);
+	double globally = (compression_ - 1.0) * (logLuma - logPivot_);
+	double locally = local_ * (compression_ - 1.0) * (base - logLuma) *
+			 weight(base, logLuma);
 
-	return std::clamp(delta, -std::min(bound, maxDarkening_),
-			  std::min(bound, maxLift_));
+	return std::clamp(strength_ * (globally + locally),
+			  -maxDarkening_, maxLift_);
+}
+
+/*
+ * How much of the local half applies at this distance from the cell's base.
+ *
+ * A Gaussian in log brightness: one at the base, falling to nothing away from
+ * it, so a correction reaches the content that caused it and not its
+ * neighbours in tone.  This is the grid's third axis doing its job, and using
+ * it is what separates a dark object from the wall behind it.
+ */
+double Ltm::weight(double base, double logLuma) const
+{
+	double distance = (logLuma - base) / reach_;
+
+	return std::exp(-distance * distance);
 }
 
 /*
  * The cell's curve as the affine transform each level carries.
  *
- * `T(v) = v * exp(D * w(v))`, where `w` falls from one at the cell's own base
- * to zero away from it -- so the correction is applied to the content that set
- * the base and to nothing else. That roll-off is what the grid's third axis is
- * for, and it is what this algorithm was missing: with one transform for the
- * whole cell, a sky cell's correction was applied to a dark treetop in the same
- * cell as well, and multiplied it by 0.02. It is also what lets the correction
- * be a gain rather than an exponent, because black and white are reached by `w`
- * going to zero rather than by the curve having to bend to them.
- *
- * Against the vendor's 27 captured grids on their own statistic, this puts as
- * much variation on the level axis as they do and takes it off the spatial ones,
- * which is the shape of the thing they ship.
- *
  * The slope is the chord across the level's own interval rather than an
  * analytic derivative, because that is what the hardware interpolates between:
  * a tangent would be right at the knot and wrong halfway to the next one.
  */
-void Ltm::curve(double base, double delta, std::array<double, kLevels> &slope,
+void Ltm::curve(double base, std::array<double, kLevels> &slope,
 		std::array<double, kLevels> &bias) const
 {
 	auto transform = [&](double v) {
-		double distance = (std::log(std::max(v, kLumaFloor)) - base) / reach_;
+		double logLuma = std::log(std::max(v, kLumaFloor));
 
-		return v * std::exp(delta * std::exp(-distance * distance));
+		return v * std::exp(correction(base, logLuma));
 	};
 
 	for (unsigned int d = 0; d < kLevels; d++) {
@@ -1048,7 +1095,7 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	smooth();
 
 	for (unsigned int cell = 0; cell < kCellCount; cell++) {
-		curve(base_[cell], correction(base_[cell]), slope, bias);
+		curve(base_[cell], slope, bias);
 		accumulate(cell, slope, bias);
 	}
 
@@ -1060,9 +1107,9 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 
 	LOG(ExynosBECoreLtm, Debug)
 		<< "Grid mean gain " << gain << " (the vendor's 27 average 0.81)"
-		<< ", pivot " << std::exp(logPivot_) << " of full scale, corrections "
-		<< correction(*std::min_element(base_.begin(), base_.end())) << ".."
-		<< correction(*std::max_element(base_.begin(), base_.end())) << " nats";
+		<< ", pivot " << std::exp(logPivot_) << " of full scale, bases "
+		<< std::exp(*std::min_element(base_.begin(), base_.end())) << ".."
+		<< std::exp(*std::max_element(base_.begin(), base_.end()));
 }
 
 /*

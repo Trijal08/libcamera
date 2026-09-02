@@ -76,8 +76,9 @@ private:
 	void frameBase();
 	void smooth();
 	double cellBase(unsigned int column, unsigned int row) const;
-	double correction(double base) const;
-	void curve(double base, double delta, std::array<double, kLevels> &slope,
+	double correction(double base, double logLuma) const;
+	double weight(double base, double logLuma) const;
+	void curve(double base, std::array<double, kLevels> &slope,
 		   std::array<double, kLevels> &bias) const;
 	void testCell(unsigned int column, unsigned int row,
 		      std::array<double, kLevels> &slope,
@@ -141,17 +142,24 @@ private:
 	 * pivot.  One is the identity; this is the one number that says how
 	 * strong the tone mapping is.
 	 */
-	double compression_ = 0.5;
+	double compression_ = 0.65;
 	/*
 	 * How far from a cell's own base its correction still applies, in nats
 	 * of brightness -- two stops.  It is what makes the grid bilateral
 	 * rather than a spatially varying curve, and what stops a sky cell's
 	 * correction reaching a dark treetop in the same cell.
 	 */
-	double reach_ = 2.0;
-	/* How far a cell may be pulled down and pushed up; see correction(). */
-	double maxDarkening_ = 0.6;
-	double maxLift_ = 1.4;
+	double reach_ = 0.8;
+	/*
+	 * How much of the local half to apply, where zero is a purely global
+	 * tone curve and one is the whole of a cell's correction applied
+	 * locally.  It is the only thing here that can make a flat surface
+	 * uneven, so it is small on purpose; see correction().
+	 */
+	double local_ = 0.3;
+	/* How far a pixel may be pulled down and pushed up; see correction(). */
+	double maxDarkening_ = 0.4;
+	double maxLift_ = 0.9;
 	double filter_ = 0.35;
 	double guideExponent_ = 0.5;
 	/* Whether the exponent field is smoothed across cells; see smooth(). */
