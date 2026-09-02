@@ -46,20 +46,28 @@
  * is one and the cell is left alone. Local contrast within a cell is scaled by
  * `a`, which stays near unity for the cells that hold most of a picture.
  *
- * Two properties follow from that shape rather than from tuning, and the
- * algorithm before this had neither. `v ** a` is monotone and fixes 0 and 1, so
- * **no cell can crush a shadow or clip a highlight that was not already one**.
- * And for a lifting cell it is concave, which makes every bias positive, so a
- * lifting cell cannot drive a pixel negative however the hardware interpolates
- * between its levels.
+ * `v ** a` is monotone and fixes 0 and 1, and for a lifting cell it is concave,
+ * which makes every bias positive -- so a lifting cell cannot drive a pixel
+ * below black however the hardware interpolates between its levels.
  *
- * What this is not is edge-aware. The grid's third axis can carry a different
- * transform per brightness, and a curve fitted to a whole cell does not use
- * that: a cell straddling a hard shadow edge lifts both of its halves by the
- * same exponent. The window's two cells of margin and the smoothing pass below
- * are what keep that from reading as a halo, and the vendor's own answer to it
- * is a network. Starting from a curve that cannot crush is worth more here than
- * starting from one that separates the halves and can.
+ * **It is not edge-aware, and on a horizon that is not a detail** [HW
+ * 2026-09-02]. The grid's third axis can carry a different transform per
+ * brightness and a curve fitted to a whole cell does not use it, so a cell gets
+ * one exponent for everything in it -- and an exponent that is right for the
+ * cell's base is badly wrong far from it. A sky cell takes `a` near 2, which is
+ * right for the sky and multiplies a dark treetop in the same cell by 0.02.
+ * An earlier version of this comment claimed no cell could crush a shadow that
+ * was not already one; what the shape guarantees is only that it cannot reach
+ * *negative*, which is a much smaller claim than it was making.
+ *
+ * Against the vendor's 27 captured grids on their own statistic, this grid
+ * moves as fast along the level axis as theirs does -- 0.202 against 0.201 --
+ * and **4.5x too fast down rows**, 0.070 against 0.0156. That is the same
+ * failure measured: the variation that belongs in the curve is being spent on
+ * space. So the exponent has to become a function of the level as well as of
+ * the cell -- the cell's own near its base, the frame's global compression
+ * curve away from it -- which is what the third axis is for and what the vendor
+ * uses it for. `docs/subsystems/camera/open.md` carries that as the next step.
  *
  * The *guide curve* says where those eight levels sit in brightness, so it is
  * not a separate decision: a grid built against one curve is a different tone
@@ -704,6 +712,19 @@ void Ltm::dump(const exynos_ispfe_stats_thumbnail &thumbnail,
 	if (!prefix)
 		return;
 
+	/*
+	 * The geometry beside the samples, because a dump on its own cannot be
+	 * registered against the picture it came from: what says where each
+	 * sample sits is @source_*, in the front end's raster, and the grid is
+	 * laid over the back end's.
+	 */
+	LOG(ExynosBECoreLtm, Info)
+		<< "Thumbnail " << thumbnail.columns << "x" << thumbnail.rows
+		<< " of " << thumbnail.source_width << "x"
+		<< thumbnail.source_height << "+" << thumbnail.source_left
+		<< "+" << thumbnail.source_top << ", scaler input "
+		<< thumbnail.scale_width << "x" << thumbnail.scale_height;
+
 	snprintf(path, sizeof(path), "%s-%u.bin", prefix, sequence);
 	out = fopen(path, "wb");
 	if (!out) {
@@ -940,14 +961,24 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 {
 	std::array<double, kLevels> slope;
 	std::array<double, kLevels> bias;
+	bool haveThumbnail = stats &&
+			     (stats->stats_type & EXYNOS_ISPFE_STATS_THUMBNAIL);
 	double gain = 0.0;
+
+	/*
+	 * Before the switch, deliberately.  What this writes is the block's
+	 * *input*, and the picture worth comparing it against is one taken with
+	 * the block off -- so making the dump conditional on the block running
+	 * would mean the two could never come from the same frame.
+	 */
+	if (haveThumbnail)
+		dump(stats->thumbnail, stats->frame_sequence);
 
 	if (!enabled_ || !gridEnabled_)
 		return;
 
 	if (!testPattern_) {
-		if (!stats ||
-		    !(stats->stats_type & EXYNOS_ISPFE_STATS_THUMBNAIL))
+		if (!haveThumbnail)
 			return;
 		/*
 		 * The ratio the filter has to match is the driver's, and it
@@ -958,7 +989,6 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 		 */
 		fitFilter(stats->thumbnail.scale_width,
 			  stats->thumbnail.scale_height);
-		dump(stats->thumbnail, stats->frame_sequence);
 		if (!reduce(stats->thumbnail))
 			return;
 	}
