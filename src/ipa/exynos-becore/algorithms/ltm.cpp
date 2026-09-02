@@ -18,8 +18,48 @@
  * cold-start state is -- the block is an identity and both curves are inert.
  * This computes one per frame, from the front end's own reduced picture of the
  * frame -- the 256 x 192 linear-RGB thumbnail the statistics buffer carries --
- * by clip-limited local histogram equalisation.  That stage's resampling
- * filter is this algorithm's too, because the picture has no other reader.
+ * as a spatially varying gamma. That stage's resampling filter is this
+ * algorithm's too, because the picture has no other reader.
+ *
+ * **The grid compresses range; it does not enhance contrast.** That distinction
+ * is the whole of this algorithm, and what it replaces -- clip-limited local
+ * histogram equalisation -- got it backwards, measurably [HW 2026-09-02,
+ * research/data/camera-ltm-comparison-2026-09-02]. Equalisation hands out
+ * output range in proportion to how many pixels sit at a brightness, so in a
+ * frame that is mostly bright the shadows are few pixels, are handed almost
+ * none of it, and come back darker than they went in: on a sunlit scene it put
+ * 3% of the frame at code 0 and 2% at 255, with the shaded ground solid black.
+ * Turning the old anchor up to a pure *global* equalisation doubled the black,
+ * which is the prediction that explanation makes and is what settled it.
+ *
+ * The reference the phone ships is the other way round in every percentile.
+ * Against the same scene ungraded, Pixel Camera holds the black point, lifts
+ * everything from the 1st to the 90th percentile by 1.1x to 1.5x, and pulls the
+ * top 1% *down* from 172 to 147. That is range compression, and it is what a
+ * tone mapper is for.
+ *
+ * So: take the frame's log-average brightness as the pivot and each cell's own
+ * log-average as its base. A compressed frame would put that base at
+ * `pivot * (base / pivot) ** k`, and the exponent that does that to the cell
+ * while fixing both ends of the range is `a = log(target) / log(base)`. Below
+ * the pivot `a < 1`, which lifts; above it `a > 1`, which pulls down; at it `a`
+ * is one and the cell is left alone. Local contrast within a cell is scaled by
+ * `a`, which stays near unity for the cells that hold most of a picture.
+ *
+ * Two properties follow from that shape rather than from tuning, and the
+ * algorithm before this had neither. `v ** a` is monotone and fixes 0 and 1, so
+ * **no cell can crush a shadow or clip a highlight that was not already one**.
+ * And for a lifting cell it is concave, which makes every bias positive, so a
+ * lifting cell cannot drive a pixel negative however the hardware interpolates
+ * between its levels.
+ *
+ * What this is not is edge-aware. The grid's third axis can carry a different
+ * transform per brightness, and a curve fitted to a whole cell does not use
+ * that: a cell straddling a hard shadow edge lifts both of its halves by the
+ * same exponent. The window's two cells of margin and the smoothing pass below
+ * are what keep that from reading as a halo, and the vendor's own answer to it
+ * is a network. Starting from a curve that cannot crush is worth more here than
+ * starting from one that separates the halves and can.
  *
  * The *guide curve* says where those eight levels sit in brightness, so it is
  * not a separate decision: a grid built against one curve is a different tone
@@ -68,8 +108,46 @@ namespace {
  */
 constexpr int kWindowCells = 2;
 
-/* Below this the grid is left alone: a curve fitted to nothing is noise. */
+/* Below this the grid is left alone: a base fitted to nothing is noise. */
 constexpr unsigned int kMinSamples = 32;
+
+/*
+ * How dark a sample is allowed to count as when its logarithm is taken.
+ *
+ * A linear sample can be zero, and below the black level it is genuinely
+ * negative, so a log-average needs a floor -- and the floor is not a detail. It
+ * is what a cell of pure black claims its base is, and therefore how hard such
+ * a cell asks to be lifted. Ten bits down is a black this pipeline's own noise
+ * floor can actually reach.
+ */
+constexpr double kLumaFloor = 1.0 / 1024.0;
+
+/*
+ * The range the per-cell exponent is held to, and neither end is taste.
+ *
+ * The low end is the grid's own. At level 0 the chord runs from black to
+ * `guideInverse(0.5 / (levels - 1))`, which is 0.0051 of full scale, so the
+ * slope that level asks for is `0.0051 ** (a - 1)` -- and that reaches the
+ * block's largest representable gain of 8 at `a = 0.606`. An exponent below
+ * this would be quietly flattened by that clamp instead of applied, which is a
+ * worse thing than being bounded on purpose.
+ *
+ * The high end is the bias's. At level 7 a convex curve's chord extrapolates
+ * back past black, and `a = 2` puts that bias at -0.86 where the block holds
+ * -1. Beyond it the clamp would again change the curve rather than the caller.
+ */
+constexpr double kMinExponent = 0.65;
+constexpr double kMaxExponent = 2.0;
+
+/*
+ * How near white a base has to be for its cell to be left alone.
+ *
+ * `log(target) / log(base)` is the exponent that maps base to target, and it is
+ * unbounded as the base approaches white because `log(base)` approaches zero
+ * there. A cell already at full scale has no range left to compress, so this is
+ * where the answer is one rather than where it is large.
+ */
+constexpr double kFlatBase = -0.02;
 
 /*
  * The linear-RGB scaler's resampling filter.
@@ -237,12 +315,10 @@ Ltm::Ltm()
 	 * which is what every mainline picture so far has been.
 	 */
 	/*
-	 * How far a cell's curve is pulled toward the frame's, and whether the
-	 * grid is smoothed across cells.  Both are the anti-banding pair, and
-	 * both are worth being able to turn off from the command line, because
-	 * what they cost is the local contrast this block exists to add.
+	 * Whether the exponent field is smoothed across cells.  It is the
+	 * anti-banding half, and it is worth being able to turn off from the
+	 * command line because what it costs is locality.
 	 */
-	anchor_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_ANCHOR", anchor_), 0.0, 1.0);
 	smoothing_ = !getenv("EXYNOS_BECORE_LTM_SMOOTH_OFF");
 
 	gridEnabled_ = !getenv("EXYNOS_BECORE_LTM_GRID_OFF");
@@ -331,8 +407,20 @@ void Ltm::buildGuide()
 
 	guide_ = curve;
 
-	for (unsigned int d = 0; d < kLevels; d++)
-		knots_[d] = guideInverse(static_cast<double>(d) / (kLevels - 1));
+	/*
+	 * Where each level sits, and the interval its slope is the chord
+	 * across.  All three are the guide curve's inverse at fixed points, so
+	 * they are the stream's rather than the frame's -- and curve() runs 768
+	 * times a frame, where this runs once.
+	 */
+	for (unsigned int d = 0; d < kLevels; d++) {
+		double step = 0.5 / (kLevels - 1);
+		double p = static_cast<double>(d) / (kLevels - 1);
+
+		knots_[d] = guideInverse(p);
+		chordLow_[d] = guideInverse(std::max(p - step, 0.0));
+		chordHigh_[d] = guideInverse(std::min(p + step, 1.0));
+	}
 }
 
 double Ltm::guide(double value) const
@@ -382,14 +470,19 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 
 	fullScale_ = tuningData["gridFullScale"].get<double>(fullScale_);
 	strength_ = tuningData["localStrength"].get<double>(strength_);
-	clipLimit_ = tuningData["localClipLimit"].get<double>(clipLimit_);
+	compression_ = tuningData["localCompression"].get<double>(compression_);
 	filter_ = tuningData["localFilter"].get<double>(filter_);
 	guideExponent_ = tuningData["guideExponent"].get<double>(guideExponent_);
-	anchor_ = tuningData["anchor"].get<double>(anchor_);
 
 	strength_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_STRENGTH", strength_),
 			       0.0, 1.0);
-	clipLimit_ = std::max(readEnv("EXYNOS_BECORE_LTM_CLIP", clipLimit_), 1.0);
+	/*
+	 * One at the top is the identity -- a frame compressed by nothing --
+	 * and the useful range is below it. Zero would map every cell's base
+	 * onto the pivot, which is a flat picture rather than a compressed one.
+	 */
+	compression_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_COMPRESSION",
+					  compression_), 0.1, 1.0);
 	filter_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_FILTER", filter_),
 			     0.0, 1.0);
 	guideExponent_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_GUIDE_EXPONENT",
@@ -407,10 +500,11 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 		bias_.assign(kCells, 0);
 		LOG(ExynosBECoreLtm, Info)
 			<< "Local tone mapping: " << kColumns << "x" << kRows
-			<< "x" << kLevels << " grid, anchor " << anchor_
-			<< (smoothing_ ? " smoothed" : " unsmoothed")
+			<< "x" << kLevels << " grid"
+			<< (smoothing_ ? ", smoothed" : ", unsmoothed")
 			<< ", guide v^" << guideExponent_
-			<< ", strength " << strength_ << ", clip " << clipLimit_
+			<< ", compression " << compression_
+			<< ", strength " << strength_
 			<< ", filter " << filter_;
 	} else {
 		guide_ = tuningGuide_;
@@ -435,23 +529,25 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 		ControlInfo(false, true, enabled_);
 
 	/*
-	 * The guide curve as a table, because reduce() applies it to every
-	 * sample of the thumbnail and the exponent never moves within a
-	 * stream.  Sampled rather than interpolated: what it feeds is a
-	 * sixteen-bin histogram, so a thousand samples of a monotone curve is
-	 * already finer than anything downstream can see.
+	 * And the one number that says how strong the mapping is, for the same
+	 * reason: what it changes is how much range the picture keeps, and
+	 * seeing that means moving it while looking at the scene.  The range
+	 * advertised is the one queueRequest() clamps to, so an application
+	 * cannot ask for a setting that is silently something else.
 	 */
-	for (unsigned int i = 0; i <= kGuideTable; i++)
-		guideTable_[i] = Ltm::guide(static_cast<double>(i) / kGuideTable);
+	context.ctrlMap[&controls::exynos_becore::LocalToneMappingCompression] =
+		ControlInfo(0.1f, 1.0f, static_cast<float>(compression_));
 
 	return 0;
 }
 
 /*
- * The application's switch, per request.
+ * The application's switch and its one knob, per request.
  *
  * All this does is record the request; what "off" means is prepare()'s, and it
- * is not "stop sending" -- see there.
+ * is not "stop sending" -- see there.  The compression takes effect on the
+ * next frame this algorithm computes a grid for, and the temporal filter walks
+ * the grid to it rather than jumping, so a slider moves the picture smoothly.
  */
 void Ltm::queueRequest([[maybe_unused]] IPAContext &context,
 		       [[maybe_unused]] const uint32_t frame,
@@ -459,11 +555,24 @@ void Ltm::queueRequest([[maybe_unused]] IPAContext &context,
 		       const ControlList &controls)
 {
 	const auto &enable = controls.get(controls::exynos_becore::LocalToneMapping);
+	const auto &compression =
+		controls.get(controls::exynos_becore::LocalToneMappingCompression);
 
 	if (enable && *enable != enabled_) {
 		enabled_ = *enable;
 		LOG(ExynosBECoreLtm, Info)
 			<< "Local tone mapping " << (enabled_ ? "on" : "off");
+	}
+
+	if (compression) {
+		double value = std::clamp(static_cast<double>(*compression),
+					  0.1, 1.0);
+
+		if (value != compression_) {
+			compression_ = value;
+			LOG(ExynosBECoreLtm, Info)
+				<< "Local tone mapping compression " << compression_;
+		}
 	}
 }
 
@@ -503,8 +612,14 @@ int Ltm::configure([[maybe_unused]] IPAContext &context,
  *
  * Luma is R + 2G + B over four, which is the Bayer weighting and needs to know
  * nothing about the colour of the light. The samples are linear and signed --
- * a sample below the black level really is negative -- so this clamps at zero
- * before the guide curve, which is defined on [0, 1].
+ * a sample below the black level really is negative -- so this floors them at
+ * @kLumaFloor, which is where a logarithm stops being one.
+ *
+ * Kept as logarithms rather than as brightnesses because every reader is an
+ * average of them: a log-average is the scale-invariant middle of a set of
+ * brightnesses, which is the one a tone curve should pivot about, where the
+ * arithmetic mean is dragged around by whatever the frame's brightest object
+ * happens to be.
  */
 bool Ltm::reduce(const exynos_ispfe_stats_thumbnail &thumbnail)
 {
@@ -519,7 +634,7 @@ bool Ltm::reduce(const exynos_ispfe_stats_thumbnail &thumbnail)
 
 	mapColumns_ = columns;
 	mapRows_ = rows;
-	coordinates_.resize(static_cast<size_t>(mapColumns_) * mapRows_);
+	logLuma_.resize(static_cast<size_t>(mapColumns_) * mapRows_);
 
 	for (unsigned int row = 0; row < mapRows_; row++)
 		for (unsigned int column = 0; column < mapColumns_; column++) {
@@ -528,11 +643,10 @@ bool Ltm::reduce(const exynos_ispfe_stats_thumbnail &thumbnail)
 				 2 * thumbnail.samples[EXYNOS_ISPFE_THUMBNAIL_GREEN][row][column] +
 				 thumbnail.samples[EXYNOS_ISPFE_THUMBNAIL_BLUE][row][column]) *
 				scale;
-			unsigned int at = static_cast<unsigned int>(
-				std::clamp(luma, 0.0, 1.0) * kGuideTable);
 
-			coordinates_[static_cast<size_t>(row) * mapColumns_ +
-				     column] = guideTable_[at];
+			logLuma_[static_cast<size_t>(row) * mapColumns_ +
+				 column] =
+				std::log(std::clamp(luma, kLumaFloor, 1.0));
 		}
 
 	return true;
@@ -602,67 +716,32 @@ void Ltm::dump(const exynos_ispfe_stats_thumbnail &thumbnail,
 }
 
 /*
- * The frame's own tone curve, on the same terms as a cell's.
+ * The frame's own brightness, which every cell is placed against.
  *
- * This is what a cell is anchored to, and the anchor is the answer to the one
- * artefact clip-limited local equalisation reliably produces: banding across a
- * flat surface. A ceiling under a lamp is featureless but not uniform, and each
- * cell equalises the histogram of its own window -- so a gradient that a viewer
- * reads as flat puts neighbouring windows' histograms in different places and
- * equalisation turns that difference into a step. Measured on two real frames,
- * two cells that are *both* featureless were getting gains 4.8% apart on
- * average and up to 19% apart, which the hardware then interpolates over a
- * 130-pixel cell. That is the banding.
- *
- * Every cell blending toward the *same* global curve pulls those apart-gains
- * back together, and it does it where the local histogram is least
- * informative: a degenerate one is exactly the case where the frame's own
- * curve is the better estimate. @anchor_ is how far, and it is a trade rather
- * than a fix -- at 1.0 this is a global tone mapper with no local anything.
- * Measured, 0.5 cuts the flat-neighbour step by half and keeps just over half
- * the local contrast; the smoothing pass below takes it down a further third.
+ * The log-average, which is Reinhard's: the geometric mean of the frame's
+ * luminance, and the scale-invariant answer to "how bright is this picture".
+ * A cell whose own base is here is left exactly alone, so this is also what
+ * the compression pivots about -- the frame keeps the brightness the exposure
+ * chose for it and only its *spread* is changed. Nothing here brightens or
+ * darkens a picture on average; that is the metering's job, not this block's.
  */
-void Ltm::global()
+void Ltm::frameBase()
 {
-    std::array<double, kBins> histogram{};
-    double population = 0.0;
-    double excess = 0.0;
-    double limit;
+	double total = 0.0;
 
-    globalCdf_.fill(0.0);
+	logPivot_ = std::log(kLumaFloor);
 
-    for (double p : coordinates_) {
-        unsigned int bin = std::min<unsigned int>(
-            static_cast<unsigned int>(std::clamp(p, 0.0, 1.0) * kBins),
-            kBins - 1);
+	if (logLuma_.size() < kMinSamples)
+		return;
 
-        histogram[bin] += 1.0;
-        population += 1.0;
-    }
+	for (double v : logLuma_)
+		total += v;
 
-    if (population < kMinSamples) {
-        /* No frame to speak of: the identity, so the anchor pulls nowhere. */
-        for (unsigned int bin = 0; bin <= kBins; bin++)
-            globalCdf_[bin] = static_cast<double>(bin) / kBins;
-        return;
-    }
-
-    limit = clipLimit_ * population / kBins;
-    for (double &count : histogram) {
-        if (count > limit) {
-            excess += count - limit;
-            count = limit;
-        }
-    }
-    for (double &count : histogram)
-        count += excess / kBins;
-
-    for (unsigned int bin = 0; bin < kBins; bin++)
-        globalCdf_[bin + 1] = globalCdf_[bin] + histogram[bin] / population;
+	logPivot_ = total / logLuma_.size();
 }
 
 /*
- * Spread each level of the grid over its neighbours.
+ * Spread the exponent field over its neighbours.
  *
  * The hardware interpolates between cell centres, so a difference between two
  * cells is already a ramp rather than an edge -- but a ramp 130 pixels wide
@@ -672,84 +751,77 @@ void Ltm::global()
  * either side instead of one, and content that really is local survives
  * because a real edge in the picture puts *many* cells on each side of it.
  *
- * Over the grid rather than over the picture. Smoothing the reduced image
- * instead would blur the evidence and leave each cell equalising its own
- * window as before; this smooths the decision.
+ * Over the exponents rather than over the slopes and biases they generate, and
+ * rather than over the picture. The exponent *is* the decision this algorithm
+ * makes, one number a cell, so smoothing it is both the cheapest of the three
+ * and the only one that cannot produce a (slope, bias) pair no exponent would
+ * have asked for. Smoothing the reduced picture instead would blur the evidence
+ * and leave each cell deciding from its own window as before.
  *
  * Edges clamp. A cell at the border has no neighbour outside the frame and
  * borrowing the far side's would wrap the top of the picture into the bottom.
  */
 void Ltm::smooth()
 {
-    static const double kernel[2 * kSmoothRadius + 1] = { 1.0, 4.0, 6.0, 4.0, 1.0 };
-    static const double weight = 16.0;
-    std::vector<double> tmp(cellSlope_.size());
+	static const double kernel[2 * kSmoothRadius + 1] = { 1.0, 4.0, 6.0, 4.0, 1.0 };
+	static const double weight = 16.0;
+	std::vector<double> tmp(exponent_.size());
 
-    if (!smoothing_)
-        return;
+	if (!smoothing_)
+		return;
 
-    auto pass = [&](std::vector<double> &field, bool alongRows) {
-        for (unsigned int row = 0; row < kRows; row++)
-            for (unsigned int column = 0; column < kColumns; column++)
-                for (unsigned int d = 0; d < kLevels; d++) {
-                    double acc = 0.0;
+	auto pass = [&](bool alongRows) {
+		for (unsigned int row = 0; row < kRows; row++)
+			for (unsigned int column = 0; column < kColumns; column++) {
+				double acc = 0.0;
 
-                    for (int k = -kSmoothRadius; k <= kSmoothRadius; k++) {
-                        int r = static_cast<int>(row);
-                        int c = static_cast<int>(column);
+				for (int k = -kSmoothRadius; k <= kSmoothRadius; k++) {
+					int r = static_cast<int>(row);
+					int c = static_cast<int>(column);
 
-                        if (alongRows)
-                            c = std::clamp(c + k, 0, static_cast<int>(kColumns) - 1);
-                        else
-                            r = std::clamp(r + k, 0, static_cast<int>(kRows) - 1);
+					if (alongRows)
+						c = std::clamp(c + k, 0,
+							       static_cast<int>(kColumns) - 1);
+					else
+						r = std::clamp(r + k, 0,
+							       static_cast<int>(kRows) - 1);
 
-                        acc += kernel[k + kSmoothRadius] *
-                               field[(static_cast<size_t>(r) * kColumns + c) *
-                                     kLevels + d];
-                    }
-                    tmp[(static_cast<size_t>(row) * kColumns + column) *
-                        kLevels + d] = acc / weight;
-                }
-        field.swap(tmp);
-    };
+					acc += kernel[k + kSmoothRadius] *
+					       exponent_[static_cast<size_t>(r) * kColumns + c];
+				}
+				tmp[static_cast<size_t>(row) * kColumns + column] =
+					acc / weight;
+			}
+		exponent_.swap(tmp);
+	};
 
-    pass(cellSlope_, true);
-    pass(cellSlope_, false);
-    pass(cellBias_, true);
-    pass(cellBias_, false);
+	pass(true);
+	pass(false);
 }
 
 /*
- * One cell's tone curve, as the affine transform each level carries.
+ * One cell's exponent: where its own base sits, and where a compressed frame
+ * would put it.
  *
- * Clip-limited histogram equalisation, in the guide coordinate rather than in
- * brightness, so that the contrast the transform hands out is spread the way
- * the levels are. The clip is what keeps it a tone mapper rather than a
- * caricature: a cell whose samples all sit in one bin would otherwise have that
- * bin stretched over the whole output range, and clipping it at @clipLimit_
- * times the mean and spreading the excess evenly bounds the local gain there
- * while leaving the rest of the curve near the identity.
+ * The base is the log-average over the cell's window, which is its footprint
+ * plus @kWindowCells of margin on each side -- the overlap with its neighbours
+ * is half of what keeps the field smooth across a boundary, the pass above
+ * being the other half.
  *
- * The result is blended toward the identity by @strength_, and both ends are
- * fixed points whatever either does: black stays black and white stays white,
- * so no cell can clip a highlight or crush a shadow that was not already.
- *
- * The slope is the chord across the level's own interval rather than an
- * analytic derivative, because that is what the hardware interpolates between:
- * a tangent would be right at the knot and wrong halfway to the next one.
+ * A frame compressed by @compression_ about the pivot would put a base of `b`
+ * at `pivot * (b / pivot) ** k`, so in logarithms the target is an affine
+ * function of the base, and the exponent that takes `b` there while leaving
+ * black at black and white at white is `log(target) / log(base)`. @strength_
+ * is then how much of that to apply, so that turning it down walks the whole
+ * grid back toward the identity rather than toward some other tone curve.
  */
-void Ltm::mapCell(unsigned int column, unsigned int row,
-		  std::array<double, kLevels> &slope,
-		  std::array<double, kLevels> &bias) const
+double Ltm::cellExponent(unsigned int column, unsigned int row) const
 {
-	std::array<double, kBins> histogram{};
-	std::array<double, kBins + 1> cdf{};
 	int first, last, firstRow, lastRow;
-	double population = 0.0;
-	double excess = 0.0;
-	double limit;
+	unsigned int population = 0;
+	double total = 0.0;
+	double base, target, exponent;
 
-	/* The cell's own footprint in the reduced picture, plus its margin. */
 	first = static_cast<int>(column * mapColumns_ / kColumns) -
 		static_cast<int>(kWindowCells * mapColumns_ / kColumns);
 	last = static_cast<int>((column + 1 + kWindowCells) * mapColumns_ / kColumns);
@@ -761,61 +833,44 @@ void Ltm::mapCell(unsigned int column, unsigned int row,
 	     y < std::min<int>(lastRow, mapRows_); y++)
 		for (int x = std::max(first, 0);
 		     x < std::min<int>(last, mapColumns_); x++) {
-			double p = coordinates_[static_cast<size_t>(y) *
-					        mapColumns_ + x];
-			unsigned int bin = std::min<unsigned int>(
-				static_cast<unsigned int>(p * kBins), kBins - 1);
-
-			histogram[bin] += 1.0;
-			population += 1.0;
+			total += logLuma_[static_cast<size_t>(y) * mapColumns_ + x];
+			population++;
 		}
 
-	if (population < kMinSamples) {
-		slope.fill(1.0);
-		bias.fill(0.0);
-		return;
-	}
+	if (population < kMinSamples)
+		return 1.0;
 
-	limit = clipLimit_ * population / kBins;
-	for (double &count : histogram) {
-		if (count > limit) {
-			excess += count - limit;
-			count = limit;
-		}
-	}
-	for (double &count : histogram)
-		count += excess / kBins;
+	base = total / population;
 
-	for (unsigned int bin = 0; bin < kBins; bin++)
-		cdf[bin + 1] = cdf[bin] + histogram[bin] / population;
+	/* Already at white: no range under it to compress, so leave it. */
+	if (base > kFlatBase)
+		return 1.0;
 
-	/*
-	 * Then toward the frame's own curve, which is what keeps two
-	 * featureless neighbours from being handed gains that differ; see
-	 * global().
-	 */
-	for (unsigned int bin = 0; bin <= kBins; bin++)
-		cdf[bin] = (1.0 - anchor_) * cdf[bin] + anchor_ * globalCdf_[bin];
+	target = logPivot_ + compression_ * (base - logPivot_);
+	exponent = 1.0 + strength_ * (target / base - 1.0);
 
-	/* The equalised curve in guide coordinates, blended toward identity. */
-	auto mapped = [&](double p) {
-		double scaled = std::clamp(p, 0.0, 1.0) * kBins;
-		unsigned int bin = std::min<unsigned int>(
-			static_cast<unsigned int>(scaled), kBins - 1);
-		double frac = scaled - bin;
-		double equalised = cdf[bin] + frac * (cdf[bin + 1] - cdf[bin]);
+	return std::clamp(exponent, kMinExponent, kMaxExponent);
+}
 
-		return (1.0 - strength_) * p + strength_ * equalised;
-	};
-
+/*
+ * The cell's curve as the affine transform each level carries.
+ *
+ * The curve is `v ** exponent` and the levels are where the guide curve puts
+ * them, so both ends are fixed points whatever the exponent does: black stays
+ * black and white stays white.
+ *
+ * The slope is the chord across the level's own interval rather than an
+ * analytic derivative, because that is what the hardware interpolates between:
+ * a tangent would be right at the knot and wrong halfway to the next one. The
+ * bias is then whatever makes that chord pass through the knot -- positive
+ * wherever the curve is concave, which is every lifting cell, so no lifting
+ * cell can drive a pixel below black.
+ */
+void Ltm::curve(double exponent, std::array<double, kLevels> &slope,
+		std::array<double, kLevels> &bias) const
+{
 	for (unsigned int d = 0; d < kLevels; d++) {
-		double step = 0.5 / (kLevels - 1);
-		double p = static_cast<double>(d) / (kLevels - 1);
-		double low = std::max(p - step, 0.0);
-		double high = std::min(p + step, 1.0);
-		double vLow = guideInverse(low);
-		double vHigh = guideInverse(high);
-		double span = vHigh - vLow;
+		double span = chordHigh_[d] - chordLow_[d];
 
 		if (span <= 0.0) {
 			slope[d] = 1.0;
@@ -823,9 +878,9 @@ void Ltm::mapCell(unsigned int column, unsigned int row,
 			continue;
 		}
 
-		slope[d] = (guideInverse(mapped(high)) -
-			    guideInverse(mapped(low))) / span;
-		bias[d] = guideInverse(mapped(p)) - slope[d] * knots_[d];
+		slope[d] = (std::pow(chordHigh_[d], exponent) -
+			    std::pow(chordLow_[d], exponent)) / span;
+		bias[d] = std::pow(knots_[d], exponent) - slope[d] * knots_[d];
 	}
 }
 
@@ -909,49 +964,39 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	}
 
 	/*
-	 * Three passes, and the order is the design: the frame's curve, then
-	 * each cell against it, then the field smoothed across cells. Only the
-	 * first of the three was ever written, and what the other two were
-	 * missing looked like banding across every flat surface.
+	 * The test pattern is four quadrants of flat gain and no exponent
+	 * describes it, so it goes straight to the grid -- and unsmoothed,
+	 * because smoothing would round off the very corners it exists to find.
 	 */
-	if (!testPattern_)
-		global();
-
-	cellSlope_.resize(kCells);
-	cellBias_.resize(kCells);
-
-	for (unsigned int row = 0; row < kRows; row++)
-		for (unsigned int column = 0; column < kColumns; column++) {
-			unsigned int cell = row * kColumns + column;
-
-			if (testPattern_)
+	if (testPattern_) {
+		for (unsigned int row = 0; row < kRows; row++)
+			for (unsigned int column = 0; column < kColumns; column++) {
 				testCell(column, row, slope, bias);
-			else
-				mapCell(column, row, slope, bias);
-
-			for (unsigned int d = 0; d < kLevels; d++) {
-				size_t at = static_cast<size_t>(cell) * kLevels + d;
-
-				cellSlope_[at] = slope[d];
-				cellBias_[at] = bias[d];
+				accumulate(row * kColumns + column, slope, bias);
 			}
-		}
+		haveGrid_ = true;
+		return;
+	}
 
 	/*
-	 * Not the test pattern, which is there to put a known shape on the
-	 * hardware: smoothing it would round off the very corners it exists to
-	 * find.
+	 * Three passes, and the order is the design: the frame's own base, then
+	 * each cell's against it, then the field smoothed across cells. Only
+	 * the first two decide anything; what the third is for is the banding
+	 * that a decision made per cell puts across every flat surface.
 	 */
-	if (!testPattern_)
-		smooth();
+	frameBase();
+
+	exponent_.resize(kCellCount);
+
+	for (unsigned int row = 0; row < kRows; row++)
+		for (unsigned int column = 0; column < kColumns; column++)
+			exponent_[static_cast<size_t>(row) * kColumns + column] =
+				cellExponent(column, row);
+
+	smooth();
 
 	for (unsigned int cell = 0; cell < kCellCount; cell++) {
-		for (unsigned int d = 0; d < kLevels; d++) {
-			size_t at = static_cast<size_t>(cell) * kLevels + d;
-
-			slope[d] = cellSlope_[at];
-			bias[d] = cellBias_[at];
-		}
+		curve(exponent_[cell], slope, bias);
 		accumulate(cell, slope, bias);
 	}
 
@@ -962,7 +1007,10 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	gain /= slope_.size() * EXYNOS_BECORE_LTM_GRID_ONE;
 
 	LOG(ExynosBECoreLtm, Debug)
-		<< "Grid mean gain " << gain << " (the vendor's 27 average 0.81)";
+		<< "Grid mean gain " << gain << " (the vendor's 27 average 0.81)"
+		<< ", pivot " << std::exp(logPivot_) << " of full scale, exponents "
+		<< *std::min_element(exponent_.begin(), exponent_.end()) << ".."
+		<< *std::max_element(exponent_.begin(), exponent_.end());
 }
 
 /*
