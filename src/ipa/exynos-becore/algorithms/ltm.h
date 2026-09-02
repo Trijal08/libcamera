@@ -75,8 +75,9 @@ private:
 		  uint32_t sequence) const;
 	void frameBase();
 	void smooth();
-	double cellExponent(unsigned int column, unsigned int row) const;
-	void curve(double exponent, std::array<double, kLevels> &slope,
+	double cellBase(unsigned int column, unsigned int row) const;
+	double correction(double base) const;
+	void curve(double base, double delta, std::array<double, kLevels> &slope,
 		   std::array<double, kLevels> &bias) const;
 	void testCell(unsigned int column, unsigned int row,
 		      std::array<double, kLevels> &slope,
@@ -102,8 +103,8 @@ private:
 	unsigned int mapColumns_ = 0;
 	unsigned int mapRows_ = 0;
 
-	/* This frame's decision: one exponent a cell, before and after smoothing. */
-	std::vector<double> exponent_;
+	/* This frame's decision: one log-average a cell, before and after smoothing. */
+	std::vector<double> base_;
 
 	std::vector<int32_t> slope_;
 	std::vector<int32_t> bias_;
@@ -141,6 +142,16 @@ private:
 	 * strong the tone mapping is.
 	 */
 	double compression_ = 0.5;
+	/*
+	 * How far from a cell's own base its correction still applies, in nats
+	 * of brightness -- two stops.  It is what makes the grid bilateral
+	 * rather than a spatially varying curve, and what stops a sky cell's
+	 * correction reaching a dark treetop in the same cell.
+	 */
+	double reach_ = 2.0;
+	/* How far a cell may be pulled down and pushed up; see correction(). */
+	double maxDarkening_ = 0.6;
+	double maxLift_ = 1.4;
 	double filter_ = 0.35;
 	double guideExponent_ = 0.5;
 	/* Whether the exponent field is smoothed across cells; see smooth(). */

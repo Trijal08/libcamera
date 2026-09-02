@@ -131,31 +131,15 @@ constexpr unsigned int kMinSamples = 32;
 constexpr double kLumaFloor = 1.0 / 1024.0;
 
 /*
- * The range the per-cell exponent is held to, and neither end is taste.
+ * The monotonicity bound on a cell's correction, as a multiple of its reach.
  *
- * The low end is the grid's own. At level 0 the chord runs from black to
- * `guideInverse(0.5 / (levels - 1))`, which is 0.0051 of full scale, so the
- * slope that level asks for is `0.0051 ** (a - 1)` -- and that reaches the
- * block's largest representable gain of 8 at `a = 0.606`. An exponent below
- * this would be quietly flattened by that clamp instead of applied, which is a
- * worse thing than being bounded on purpose.
- *
- * The high end is the bias's. At level 7 a convex curve's chord extrapolates
- * back past black, and `a = 2` puts that bias at -0.86 where the block holds
- * -1. Beyond it the clamp would again change the curve rather than the caller.
+ * `v * exp(D * w(v))` with a Gaussian `w` rises everywhere only while
+ * `|D| * max(u * exp(-(u / reach) ** 2)) < reach ** 2 / 2`, and that maximum is
+ * at `u = reach / sqrt(2)`.  What comes out is `|D| < reach / (sqrt(2) * exp(-0.5))`,
+ * which is this.  Past it a cell's curve folds back on itself and the driver
+ * refuses the block, so it is a limit rather than a preference.
  */
-constexpr double kMinExponent = 0.65;
-constexpr double kMaxExponent = 2.0;
-
-/*
- * How near white a base has to be for its cell to be left alone.
- *
- * `log(target) / log(base)` is the exponent that maps base to target, and it is
- * unbounded as the base approaches white because `log(base)` approaches zero
- * there. A cell already at full scale has no range left to compress, so this is
- * where the answer is one rather than where it is large.
- */
-constexpr double kFlatBase = -0.02;
+constexpr double kCorrectionBound = 1.166;
 
 /*
  * The linear-RGB scaler's resampling filter.
@@ -479,6 +463,9 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 	fullScale_ = tuningData["gridFullScale"].get<double>(fullScale_);
 	strength_ = tuningData["localStrength"].get<double>(strength_);
 	compression_ = tuningData["localCompression"].get<double>(compression_);
+	reach_ = tuningData["localReach"].get<double>(reach_);
+	maxDarkening_ = tuningData["localMaxDarkening"].get<double>(maxDarkening_);
+	maxLift_ = tuningData["localMaxLift"].get<double>(maxLift_);
 	filter_ = tuningData["localFilter"].get<double>(filter_);
 	guideExponent_ = tuningData["guideExponent"].get<double>(guideExponent_);
 
@@ -491,6 +478,10 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 	 */
 	compression_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_COMPRESSION",
 					  compression_), 0.1, 1.0);
+	reach_ = std::max(readEnv("EXYNOS_BECORE_LTM_REACH", reach_), 0.1);
+	maxDarkening_ = std::max(readEnv("EXYNOS_BECORE_LTM_DARKEN",
+					 maxDarkening_), 0.0);
+	maxLift_ = std::max(readEnv("EXYNOS_BECORE_LTM_LIFT", maxLift_), 0.0);
 	filter_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_FILTER", filter_),
 			     0.0, 1.0);
 	guideExponent_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_GUIDE_EXPONENT",
@@ -513,6 +504,8 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 			<< ", guide v^" << guideExponent_
 			<< ", compression " << compression_
 			<< ", strength " << strength_
+			<< ", reach " << reach_
+			<< ", darken " << maxDarkening_ << " lift " << maxLift_
 			<< ", filter " << filter_;
 	} else {
 		guide_ = tuningGuide_;
@@ -762,7 +755,7 @@ void Ltm::frameBase()
 }
 
 /*
- * Spread the exponent field over its neighbours.
+ * Spread the base field over its neighbours.
  *
  * The hardware interpolates between cell centres, so a difference between two
  * cells is already a ramp rather than an edge -- but a ramp 130 pixels wide
@@ -772,12 +765,14 @@ void Ltm::frameBase()
  * either side instead of one, and content that really is local survives
  * because a real edge in the picture puts *many* cells on each side of it.
  *
- * Over the exponents rather than over the slopes and biases they generate, and
- * rather than over the picture. The exponent *is* the decision this algorithm
+ * Over the bases rather than over the slopes and biases they generate, and
+ * rather than over the picture. The base *is* the decision this algorithm
  * makes, one number a cell, so smoothing it is both the cheapest of the three
- * and the only one that cannot produce a (slope, bias) pair no exponent would
- * have asked for. Smoothing the reduced picture instead would blur the evidence
- * and leave each cell deciding from its own window as before.
+ * and the only one that cannot produce a (slope, bias) pair no base would have
+ * asked for -- and it is in logarithms, so a blur of it is a blur of the
+ * correction too, the two being related by a constant. Smoothing the reduced
+ * picture instead would blur the evidence and leave each cell deciding from its
+ * own window as before.
  *
  * Edges clamp. A cell at the border has no neighbour outside the frame and
  * borrowing the far side's would wrap the top of the picture into the bottom.
@@ -786,7 +781,7 @@ void Ltm::smooth()
 {
 	static const double kernel[2 * kSmoothRadius + 1] = { 1.0, 4.0, 6.0, 4.0, 1.0 };
 	static const double weight = 16.0;
-	std::vector<double> tmp(exponent_.size());
+	std::vector<double> tmp(base_.size());
 
 	if (!smoothing_)
 		return;
@@ -808,12 +803,12 @@ void Ltm::smooth()
 							       static_cast<int>(kRows) - 1);
 
 					acc += kernel[k + kSmoothRadius] *
-					       exponent_[static_cast<size_t>(r) * kColumns + c];
+					       base_[static_cast<size_t>(r) * kColumns + c];
 				}
 				tmp[static_cast<size_t>(row) * kColumns + column] =
 					acc / weight;
 			}
-		exponent_.swap(tmp);
+		base_.swap(tmp);
 	};
 
 	pass(true);
@@ -821,27 +816,20 @@ void Ltm::smooth()
 }
 
 /*
- * One cell's exponent: where its own base sits, and where a compressed frame
- * would put it.
+ * One cell's base: the log-average of the window it decides from.
  *
- * The base is the log-average over the cell's window, which is its footprint
- * plus @kWindowCells of margin on each side -- the overlap with its neighbours
- * is half of what keeps the field smooth across a boundary, the pass above
- * being the other half.
+ * The window is the cell's own footprint plus @kWindowCells of margin on each
+ * side, and the overlap with its neighbours is half of what keeps the field
+ * smooth across a boundary, the smoothing pass above being the other half.
  *
- * A frame compressed by @compression_ about the pivot would put a base of `b`
- * at `pivot * (b / pivot) ** k`, so in logarithms the target is an affine
- * function of the base, and the exponent that takes `b` there while leaving
- * black at black and white at white is `log(target) / log(base)`. @strength_
- * is then how much of that to apply, so that turning it down walks the whole
- * grid back toward the identity rather than toward some other tone curve.
+ * The frame's own base is returned for a cell with nothing in it, because that
+ * is the base whose correction is zero.
  */
-double Ltm::cellExponent(unsigned int column, unsigned int row) const
+double Ltm::cellBase(unsigned int column, unsigned int row) const
 {
 	int first, last, firstRow, lastRow;
 	unsigned int population = 0;
 	double total = 0.0;
-	double base, target, exponent;
 
 	first = static_cast<int>(column * mapColumns_ / kColumns) -
 		static_cast<int>(kWindowCells * mapColumns_ / kColumns);
@@ -859,37 +847,72 @@ double Ltm::cellExponent(unsigned int column, unsigned int row) const
 		}
 
 	if (population < kMinSamples)
-		return 1.0;
+		return logPivot_;
 
-	base = total / population;
+	return total / population;
+}
 
-	/* Already at white: no range under it to compress, so leave it. */
-	if (base > kFlatBase)
-		return 1.0;
+/*
+ * What a cell asks for, in nats of brightness.
+ *
+ * A frame compressed by @compression_ about the pivot would move a base of `b`
+ * to `pivot * (b / pivot) ** k`, so the correction is `(k - 1) * (ln b - ln
+ * pivot)` -- **linear in the base**, which is the whole reason it is expressed
+ * this way. The exponent that does the same job has to fix `v = 1`, so all of a
+ * bright cell's correction is crammed into a steepening curve and the exponent
+ * it needs runs away as the base approaches white: two neighbouring sky cells a
+ * third of a stop apart came out with curves half a stop apart where they were
+ * applied, and a sky is exactly the large smooth surface where that reads as a
+ * stain. The correction does not do that. Neighbours differ by `1 - k` times
+ * however little their bases do, and nothing here divides by a logarithm.
+ *
+ * The two limits are not symmetric and that is deliberate. What a bright cell
+ * darkens is usually a large smooth surface where a difference between
+ * neighbours is plainly visible; what a dark one lifts is usually textured,
+ * where it is not. Measured on a sunlit horizon, holding the darkening to 0.6
+ * nats puts the spread of the sky at a fixed input brightness at 1.9 of 255,
+ * against 1.7 for the picture with the block off and 5.9 for the exponent this
+ * replaces -- while a lift of 1.4 keeps the treeline's 5th percentile at 30
+ * where the ungraded picture has 25.
+ */
+double Ltm::correction(double base) const
+{
+	double bound = kCorrectionBound * reach_;
+	double delta = strength_ * (compression_ - 1.0) * (base - logPivot_);
 
-	target = logPivot_ + compression_ * (base - logPivot_);
-	exponent = 1.0 + strength_ * (target / base - 1.0);
-
-	return std::clamp(exponent, kMinExponent, kMaxExponent);
+	return std::clamp(delta, -std::min(bound, maxDarkening_),
+			  std::min(bound, maxLift_));
 }
 
 /*
  * The cell's curve as the affine transform each level carries.
  *
- * The curve is `v ** exponent` and the levels are where the guide curve puts
- * them, so both ends are fixed points whatever the exponent does: black stays
- * black and white stays white.
+ * `T(v) = v * exp(D * w(v))`, where `w` falls from one at the cell's own base
+ * to zero away from it -- so the correction is applied to the content that set
+ * the base and to nothing else. That roll-off is what the grid's third axis is
+ * for, and it is what this algorithm was missing: with one transform for the
+ * whole cell, a sky cell's correction was applied to a dark treetop in the same
+ * cell as well, and multiplied it by 0.02. It is also what lets the correction
+ * be a gain rather than an exponent, because black and white are reached by `w`
+ * going to zero rather than by the curve having to bend to them.
+ *
+ * Against the vendor's 27 captured grids on their own statistic, this puts as
+ * much variation on the level axis as they do and takes it off the spatial ones,
+ * which is the shape of the thing they ship.
  *
  * The slope is the chord across the level's own interval rather than an
  * analytic derivative, because that is what the hardware interpolates between:
- * a tangent would be right at the knot and wrong halfway to the next one. The
- * bias is then whatever makes that chord pass through the knot -- positive
- * wherever the curve is concave, which is every lifting cell, so no lifting
- * cell can drive a pixel below black.
+ * a tangent would be right at the knot and wrong halfway to the next one.
  */
-void Ltm::curve(double exponent, std::array<double, kLevels> &slope,
+void Ltm::curve(double base, double delta, std::array<double, kLevels> &slope,
 		std::array<double, kLevels> &bias) const
 {
+	auto transform = [&](double v) {
+		double distance = (std::log(std::max(v, kLumaFloor)) - base) / reach_;
+
+		return v * std::exp(delta * std::exp(-distance * distance));
+	};
+
 	for (unsigned int d = 0; d < kLevels; d++) {
 		double span = chordHigh_[d] - chordLow_[d];
 
@@ -899,9 +922,8 @@ void Ltm::curve(double exponent, std::array<double, kLevels> &slope,
 			continue;
 		}
 
-		slope[d] = (std::pow(chordHigh_[d], exponent) -
-			    std::pow(chordLow_[d], exponent)) / span;
-		bias[d] = std::pow(knots_[d], exponent) - slope[d] * knots_[d];
+		slope[d] = (transform(chordHigh_[d]) - transform(chordLow_[d])) / span;
+		bias[d] = transform(knots_[d]) - slope[d] * knots_[d];
 	}
 }
 
@@ -1016,17 +1038,17 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	 */
 	frameBase();
 
-	exponent_.resize(kCellCount);
+	base_.resize(kCellCount);
 
 	for (unsigned int row = 0; row < kRows; row++)
 		for (unsigned int column = 0; column < kColumns; column++)
-			exponent_[static_cast<size_t>(row) * kColumns + column] =
-				cellExponent(column, row);
+			base_[static_cast<size_t>(row) * kColumns + column] =
+				cellBase(column, row);
 
 	smooth();
 
 	for (unsigned int cell = 0; cell < kCellCount; cell++) {
-		curve(exponent_[cell], slope, bias);
+		curve(base_[cell], correction(base_[cell]), slope, bias);
 		accumulate(cell, slope, bias);
 	}
 
@@ -1038,9 +1060,9 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 
 	LOG(ExynosBECoreLtm, Debug)
 		<< "Grid mean gain " << gain << " (the vendor's 27 average 0.81)"
-		<< ", pivot " << std::exp(logPivot_) << " of full scale, exponents "
-		<< *std::min_element(exponent_.begin(), exponent_.end()) << ".."
-		<< *std::max_element(exponent_.begin(), exponent_.end());
+		<< ", pivot " << std::exp(logPivot_) << " of full scale, corrections "
+		<< correction(*std::min_element(base_.begin(), base_.end())) << ".."
+		<< correction(*std::max_element(base_.begin(), base_.end())) << " nats";
 }
 
 /*
