@@ -9,6 +9,19 @@ struct IPAConfigInfo {
 	libcamera.ControlInfoMap sensorControls;
 
 	/*
+	 * Whether this stream is the receiver's own Bayer one, which has a
+	 * front end and no back end at all.
+	 *
+	 * It is a property of the configuration rather than of a frame, so it
+	 * is said once here: with it set there is no back-end parameters
+	 * buffer, `ExynosBECoreParams::backEnd` is null, and an algorithm whose
+	 * block lives in that buffer is skipped rather than handed nothing.
+	 * The exposure loop is unaffected either way -- it writes no block at
+	 * all and drives the sensor over V4L2 controls.
+	 */
+	bool raw;
+
+	/*
 	 * The back end's own geometry, which one of the tuning trees is keyed
 	 * on: the crop the chain is taken from, read back from the driver
 	 * rather than derived here, and the chain itself. Their ratio is the

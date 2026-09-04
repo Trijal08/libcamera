@@ -125,6 +125,12 @@ private:
 	/* The last frame prepare() ran for, which is what the statistics get. */
 	uint32_t frame_ = 0;
 	bool haveFrame_ = false;
+	/*
+	 * Whether this stream has a back end at all.  A raw stream does not;
+	 * configure() is told, and both fillParams() and processStats() skip
+	 * the algorithms whose block would have gone in its buffer.
+	 */
+	bool haveBackEnd_ = true;
 
 	/* What was last written to the sensor, so that nothing is rewritten. */
 	int32_t sentExposure_ = 0;
@@ -341,6 +347,7 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo,
 	context_.frameContexts.clear();
 	context_.activeState = {};
 	haveFrame_ = false;
+	haveBackEnd_ = !configInfo.raw;
 
 	int sensor = describeSensor(configInfo.sensorInfo,
 				    configInfo.sensorControls);
@@ -440,10 +447,11 @@ void IPAExynosBECore::queueRequest(uint32_t request, const ControlList &controls
 void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 				 uint32_t frontEndBufferId)
 {
-	auto it = buffers_.find(bufferId);
+	bool haveBackEnd = haveBackEnd_;
+	auto it = haveBackEnd ? buffers_.find(bufferId) : buffers_.end();
 	auto front = buffers_.find(frontEndBufferId);
 
-	if (it == buffers_.end() || front == buffers_.end()) {
+	if (front == buffers_.end() || (haveBackEnd && it == buffers_.end())) {
 		LOG(IPAExynosBECore, Error)
 			<< "Parameters buffer " << bufferId << " or "
 			<< frontEndBufferId << " is not mapped";
@@ -464,12 +472,28 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 	frameContext.sensor.exposure = context_.activeState.agc.exposure;
 	frameContext.sensor.gainCode = context_.activeState.agc.gainCode;
 
-	BECoreParams backEnd(it->second.planes()[0]);
+	std::optional<BECoreParams> backEnd;
+	if (haveBackEnd)
+		backEnd.emplace(it->second.planes()[0]);
 	ISPFEParams frontEnd(front->second.planes()[0]);
-	ExynosBECoreParams params{ &backEnd, &frontEnd };
+	ExynosBECoreParams params{ haveBackEnd ? &*backEnd : nullptr, &frontEnd };
 
-	for (const auto &algo : algorithms())
+	for (const auto &a : algorithms()) {
+		Algorithm *algo = static_cast<Algorithm *>(a.get());
+
+		/*
+		 * A raw stream has a front end and no back end, so a block that
+		 * lives in the back end's buffer has nowhere to go. Skipping
+		 * the algorithm rather than handing it a null buffer is what
+		 * keeps it from having to know: the tone mapper's grid alone
+		 * costs more than every front-end algorithm together, and it
+		 * would be computed for a block that is not running.
+		 */
+		if (!params.backEnd && algo->backEndOnly_)
+			continue;
+
 		algo->prepare(context_, request, frameContext, &params);
+	}
 
 	/*
 	 * Collected here rather than in process(), because this is the frame
@@ -485,7 +509,8 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 
 	metadataReady.emit(request, metadata);
 
-	paramsComputed.emit(request, backEnd.bytesused(), frontEnd.bytesused());
+	paramsComputed.emit(request, haveBackEnd ? backEnd->bytesused() : 0,
+			    frontEnd.bytesused());
 }
 
 void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
@@ -536,6 +561,10 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 
 	for (const auto &a : algorithms()) {
 		Algorithm *algo = static_cast<Algorithm *>(a.get());
+
+		/* As in fillParams(): nothing for a back-end block to act on. */
+		if (!haveBackEnd_ && algo->backEndOnly_)
+			continue;
 
 		algo->process(context_, request, frameContext, stats, metadata);
 	}

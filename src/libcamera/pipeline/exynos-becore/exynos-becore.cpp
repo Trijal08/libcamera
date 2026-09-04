@@ -689,7 +689,9 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 
 	FrameInfo &info = it->second;
 
-	info.params->_d()->metadata().planes()[0].bytesused = bytesused;
+	/* A raw stream has no back-end buffer to have filled. */
+	if (info.params)
+		info.params->_d()->metadata().planes()[0].bytesused = bytesused;
 	info.frontParams->_d()->metadata().planes()[0].bytesused =
 		frontEndBytesused;
 
@@ -699,15 +701,17 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 	 * a non-null pointer in a FrameInfo means exactly "still ours", which
 	 * is what releaseFrame() needs to know.
 	 */
-	int ret = params_->queueBuffer(info.params);
-	if (ret) {
-		LOG(ExynosBECore, Error)
-			<< "Cannot queue the parameters buffer: " << ret;
-		availableParams_.push_back(info.params);
+	if (info.params) {
+		int ret = params_->queueBuffer(info.params);
+		if (ret) {
+			LOG(ExynosBECore, Error)
+				<< "Cannot queue the parameters buffer: " << ret;
+			availableParams_.push_back(info.params);
+		}
+		info.params = nullptr;
 	}
-	info.params = nullptr;
 
-	ret = frontParams_->queueBuffer(info.frontParams);
+	int ret = frontParams_->queueBuffer(info.frontParams);
 	if (ret) {
 		LOG(ExynosBECore, Error)
 			<< "Cannot queue the front end's parameters buffer: "
@@ -1167,8 +1171,10 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 
 	cfg.setStream(data->activeStream());
 
-	if (!data->rawActive_) {
+	{
 		ipa::exynos_becore::IPAConfigInfo ipaConfig{};
+
+		ipaConfig.raw = data->rawActive_;
 
 		ret = data->sensor_->sensorInfo(&ipaConfig.sensorInfo);
 		if (ret)
@@ -1196,8 +1202,15 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 		 * A node that does not answer leaves the rectangle empty and
 		 * the IPA falls back to a ratio of 1.
 		 */
+		/*
+		 * Only the back end has a crop to report, and only its tuning
+		 * trees are keyed on one.  A raw configuration leaves the
+		 * rectangle empty, which is the same fallback a node that does
+		 * not answer produces.
+		 */
 		ipaConfig.chain = outputFormat.size;
-		if (dev->getSelection(V4L2_SEL_TGT_CROP, &ipaConfig.crop))
+		if (!data->rawActive_ &&
+		    dev->getSelection(V4L2_SEL_TGT_CROP, &ipaConfig.crop))
 			LOG(ExynosBECore, Warning)
 				<< "The processed node does not report its crop;"
 				   " the noise reducer will meter as unscaled";
@@ -1214,17 +1227,20 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 		if (ret)
 			return ret;
 
-		V4L2DeviceFormat paramsFormat;
-		paramsFormat.fourcc = V4L2PixelFormat(V4L2_META_FMT_BECORE_PARAMS);
-		ret = data->params_->setFormat(&paramsFormat);
-		if (ret)
-			return ret;
-
 		V4L2DeviceFormat frontFormat;
 		frontFormat.fourcc = V4L2PixelFormat(V4L2_META_FMT_ISPFE_PARAMS);
 		ret = data->frontParams_->setFormat(&frontFormat);
 		if (ret)
 			return ret;
+
+		if (!data->rawActive_) {
+			V4L2DeviceFormat paramsFormat;
+			paramsFormat.fourcc =
+				V4L2PixelFormat(V4L2_META_FMT_BECORE_PARAMS);
+			ret = data->params_->setFormat(&paramsFormat);
+			if (ret)
+				return ret;
+		}
 	}
 
 	LOG(ExynosBECore, Info)
@@ -1260,10 +1276,18 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 		return ret;
 
 	/*
-	 * The raw path is the receiver's own node and the back end does not run
-	 * for it, so there is nothing for an IPA to program.
+	 * The front end runs for **both** paths, and only the back end's own
+	 * parameters are skipped for a raw stream.
+	 *
+	 * It used to skip all of this, which left a raw stream with no
+	 * statistics, no IPA and -- because the frame-start signal is what
+	 * drives DelayedControls -- nothing writing the sensor at all. A raw
+	 * capture then ran at whatever exposure the sensor was last left at,
+	 * which from cold is every pixel clipped [HW 2026-09-04]. The receiver
+	 * meters the frame it is writing, above everything the pixel pipeline
+	 * does, so the statistics are as valid there as here.
 	 */
-	if (!data->rawActive_) {
+	{
 		/*
 		 * Sized by the request cap rather than by the stream's buffer
 		 * count: what consumes one is a request in flight, and the
@@ -1295,7 +1319,7 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 		data->delayedCtrls_->reset();
 		data->receiver_->setFrameStartEnabled(true);
 
-		ret = data->params_->streamOn();
+		ret = data->rawActive_ ? 0 : data->params_->streamOn();
 		if (!ret)
 			ret = data->frontParams_->streamOn();
 		if (!ret)
@@ -1303,7 +1327,8 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 		if (ret) {
 			data->receiver_->setFrameStartEnabled(false);
 			data->frontParams_->streamOff();
-			data->params_->streamOff();
+			if (!data->rawActive_)
+				data->params_->streamOff();
 			data->ipa_->stop();
 			data->freeStatsBuffers();
 			data->freeParamsBuffers();
@@ -1323,11 +1348,14 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 
 	ret = dev->streamOn();
 	if (ret) {
-		if (!data->rawActive_) {
+		data->stats_->streamOff();
+		data->frontParams_->streamOff();
+		if (!data->rawActive_)
 			data->params_->streamOff();
-			data->ipa_->stop();
-			data->freeParamsBuffers();
-		}
+		data->receiver_->setFrameStartEnabled(false);
+		data->ipa_->stop();
+		data->freeStatsBuffers();
+		data->freeParamsBuffers();
 		dev->releaseBuffers();
 		return ret;
 	}
@@ -1342,15 +1370,14 @@ void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 
 	dev->streamOff();
 
-	if (!data->rawActive_) {
-		data->stats_->streamOff();
-		data->frontParams_->streamOff();
+	data->stats_->streamOff();
+	data->frontParams_->streamOff();
+	if (!data->rawActive_)
 		data->params_->streamOff();
-		data->receiver_->setFrameStartEnabled(false);
-		data->ipa_->stop();
-		data->freeStatsBuffers();
-		data->freeParamsBuffers();
-	}
+	data->receiver_->setFrameStartEnabled(false);
+	data->ipa_->stop();
+	data->freeStatsBuffers();
+	data->freeParamsBuffers();
 
 	/*
 	 * Anything still tracked never reached the driver, so streamOff() above
@@ -1391,10 +1418,7 @@ int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 		return -ENOENT;
 	}
 
-	if (data->rawActive_)
-		return data->activeDevice()->queueBuffer(buffer);
-
-	if (data->availableParams_.empty() ||
+	if ((!data->rawActive_ && data->availableParams_.empty()) ||
 	    data->availableFrontParams_.empty()) {
 		/*
 		 * Say how the pools got empty, because "none free" does not
@@ -1417,8 +1441,11 @@ int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 		return -ENOBUFS;
 	}
 
-	FrameBuffer *params = data->availableParams_.back();
-	data->availableParams_.pop_back();
+	FrameBuffer *params = nullptr;
+	if (!data->rawActive_) {
+		params = data->availableParams_.back();
+		data->availableParams_.pop_back();
+	}
 	FrameBuffer *frontParams = data->availableFrontParams_.back();
 	data->availableFrontParams_.pop_back();
 
@@ -1435,14 +1462,21 @@ int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 	 * Asynchronous: the buffers are queued from paramsComputed(), so that
 	 * the parameters reach the driver before the frame that consumes them.
 	 */
-	data->ipa_->fillParams(frame, params->cookie(), frontParams->cookie());
+	/*
+	 * The back-end cookie is meaningless for a raw stream and the IPA does
+	 * not read it: it was told at configure() that this stream has no back
+	 * end, and skips the algorithms whose block would have gone there.
+	 */
+	data->ipa_->fillParams(frame, params ? params->cookie() : 0,
+			       frontParams->cookie());
 
 	return 0;
 }
 
 int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
 {
-	int ret = params_->allocateBuffers(count, &paramsBuffers_);
+	/* A raw stream has no back end, so it has no block to put in one. */
+	int ret = rawActive_ ? 0 : params_->allocateBuffers(count, &paramsBuffers_);
 	if (ret < 0)
 		return ret;
 
