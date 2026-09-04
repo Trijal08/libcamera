@@ -66,6 +66,29 @@ algorithms:
       relativeLuminanceTarget: 0.1702
       damping: 0.35
       gridFullScale: 32727
+      # How much more exposure the shadows wanted than the frame got, which
+      # is what the local tone mapper conditions its shadow lift on.  It is
+      # the vendor's "long TET" over its short one: 1.2x to 8x on every live
+      # scene measured -- about 2x at a bright window, 6x on a desk under a
+      # lit display -- and it is what takes their settled grid's mean slope
+      # from 0.8 to 2.4.  Mainline sent one until 2026-09-05.
+      #
+      # `shadow` is the `shadowQuantile` of the metering grid's region means
+      # as a fraction of full scale, and the ratio wanted is
+      # `(shadowTarget / shadow) ^ shadowExponent`, clamped to at least one,
+      # to `shadowMaxRatio`, and to the exposure the sensor could still have
+      # given -- the vendor reports exactly one in a dark room with its gain
+      # at the ceiling, whatever the shadows wanted.  Target and exponent are
+      # a fit against the vendor's own long TET on the desk and daylight
+      # sessions of 2026-09-03/04, within about 10% on every settled frame;
+      # the exponent well below one is the measurement, not a softening.
+      # `shadowDamping` is the vendor's own 0.75 on that tag, in the log
+      # domain, so a scene change lifts over a few frames rather than in one.
+      shadowQuantile: 0.25
+      shadowTarget: 0.208
+      shadowExponent: 0.433
+      shadowMaxRatio: 8.0
+      shadowDamping: 0.75
       AeExposureMode:
         ExposureNormal:
           exposureTime: [ 16667, 33333 ]

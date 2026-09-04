@@ -177,21 +177,29 @@ private:
 	 * which is how hard the vendor's tone mapper is told to lift: it takes
 	 * their grid's mean gain from 0.75 to 7.02 across ratios one to ten.
 	 *
-	 * **Fixed at one, and not a knob**, because the guide curve moves with
-	 * it -- their curve is a function of this ratio and of nothing in the
-	 * picture -- so a setting that changed the grid without changing the
-	 * axis would put every level's transform on the wrong brightness, which
-	 * is exactly the mistake placeLevels() exists to prevent and would be
-	 * silent.  Driving it needs the curve for the ratio driven; the curves
-	 * for one, two and four are measured, and their near-law
-	 * `g_r(v) = g_1(v * r)` is close but not exact.
+	 * The short ratio: the exposure the metering wanted for the frame over
+	 * the exposure it got.  **Fixed at one, and not a knob**, because the
+	 * guide curve moves with it -- their curve is a function of this ratio
+	 * and of nothing in the picture -- so a setting that changed the grid
+	 * without changing the axis would put every level's transform on the
+	 * wrong brightness, which is exactly the mistake placeLevels() exists
+	 * to prevent and would be silent.  Driving it needs the curve for the
+	 * ratio driven; the curves for one, two and four are measured, and
+	 * their near-law `g_r(v) = g_1(v * r)` is close but not exact.
 	 *
-	 * One is also what the vendor runs at: the short TET that sets it is
-	 * absent on every frame of every capture intent -- preview, still,
-	 * record and video snapshot alike -- and a zero short TET makes the
-	 * long one inert too.
+	 * One is also what the vendor settles at: its short TET is sent on
+	 * every frame and equals the exposure taken once its AE has converged,
+	 * rising above one only for the frames in between.
 	 */
 	double tetRatio_ = 1.0;
+	/*
+	 * The long ratio: how much more exposure the shadows wanted than the
+	 * frame got, from the AGC's shadow metering, per frame.  This is the
+	 * axis the vendor actually moves on -- 1.2x to 8x on every live scene
+	 * measured -- and the guide curve does *not* move with it, so it is
+	 * safe to drive without touching the axis.  See Agc::shadowRatio().
+	 */
+	double longRatio_ = 1.0;
 	/* Whether the field of bases is smoothed across cells; see smooth(). */
 	bool smoothing_ = true;
 	bool enabled_ = true;

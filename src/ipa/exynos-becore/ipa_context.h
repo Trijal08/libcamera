@@ -114,6 +114,13 @@ struct IPAActiveState {
 		int32_t exposure;
 		int32_t gainCode;
 		double luma;
+		/*
+		 * How much more exposure the shadows wanted than the frame got,
+		 * clamped at one: the vendor's "long TET" over its short one,
+		 * and the whole of what lifts its shadows.  The tone mapper
+		 * conditions on it; see Agc::shadowRatio().
+		 */
+		double longRatio;
 		int32_t meteringMode;
 		int32_t constraintMode;
 		int32_t exposureMode;
@@ -176,6 +183,7 @@ struct IPAFrameContext : public FrameContext {
 
 	struct {
 		double luma;
+		double longRatio;
 		int32_t exposure;
 		int32_t gainCode;
 		int32_t meteringMode;

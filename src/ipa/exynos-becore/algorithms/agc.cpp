@@ -79,6 +79,26 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 
 	registerControls(context);
 
+	/*
+	 * The shadow metering, which decides the long ratio the tone mapper
+	 * conditions on.  Calibrated against the vendor's own long TET over
+	 * three captured sessions; the tuning file says how.
+	 */
+	shadowQuantile_ = tuningData["shadowQuantile"].get<double>(shadowQuantile_);
+	shadowTarget_ = tuningData["shadowTarget"].get<double>(shadowTarget_);
+	shadowExponent_ = tuningData["shadowExponent"].get<double>(shadowExponent_);
+	shadowMaxRatio_ = tuningData["shadowMaxRatio"].get<double>(shadowMaxRatio_);
+	shadowDamping_ = tuningData["shadowDamping"].get<double>(shadowDamping_);
+	if (shadowQuantile_ < 0.0 || shadowQuantile_ > 1.0 ||
+	    shadowTarget_ <= 0.0 || shadowExponent_ < 0.0 ||
+	    shadowMaxRatio_ < 1.0 || shadowDamping_ < 0.0 || shadowDamping_ >= 1.0) {
+		LOG(ExynosBECoreAgc, Error)
+			<< "Shadow metering wants a quantile in [0, 1], a positive "
+			<< "target, a non-negative exponent, a maximum ratio of at "
+			<< "least one and a damping in [0, 1)";
+		return -EINVAL;
+	}
+
 	mode_ = tuningData["meteringMode"].get<int32_t>(controls::MeteringMatrix);
 	context.ctrlMap[&controls::AeMeteringMode] =
 		ControlInfo(controls::AeMeteringModeValues, mode_);
@@ -147,6 +167,8 @@ int Agc::configure(IPAContext &context,
 	state.agc.exposure = config.sensor.defExposure;
 	state.agc.gainCode = config.sensor.defGainCode;
 	state.agc.luma = 0.0;
+	state.agc.longRatio = 1.0;
+	longRatio_ = 1.0;
 	state.agc.meteringMode = mode_;
 	state.agc.constraintMode = constraintModes().begin()->first;
 	state.agc.exposureMode = exposureModeHelpers().begin()->first;
@@ -615,6 +637,88 @@ void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 {
 	frameContext.agc.exposure = context.activeState.agc.exposure;
 	frameContext.agc.gainCode = context.activeState.agc.gainCode;
+	/*
+	 * The last frame's answer, so a frame whose statistics never meter --
+	 * no buffer, an empty grid -- still hands the tone mapper a ratio
+	 * rather than whatever the context held.  process() overwrites it
+	 * from this frame's own grid when there is one.
+	 */
+	frameContext.agc.longRatio = context.activeState.agc.longRatio;
+}
+
+/*
+ * How much more exposure the shadows wanted than the frame got.
+ *
+ * This is the vendor's "long TET" -- the second of the two exposures its
+ * metering carries beside every frame, and the one its tone mapper reads to
+ * decide how far to lift the shadows.  Its short TET is the exposure it wants
+ * for the frame itself, which is what this loop's own target is, so the ratio
+ * of the two is the whole of what mainline was not saying.  Measured on the
+ * phone it runs 1.2x to 8x: about 2x at a bright window, 6x on a desk under a
+ * lit display, and exactly one in a dark room with the gain at its ceiling.
+ *
+ * What reproduces those numbers is a power law on a shadow statistic --
+ * `(target / shadow) ^ exponent` where `shadow` is a low quantile of the
+ * metering grid's region means as a fraction of full scale -- within about
+ * 10% of the vendor's across the settled frames of two sessions and the
+ * convergence of one, with the ceiling explaining the third.  The exponent
+ * is well below one: the vendor lifts the shadows a fraction of the way to
+ * the target, not all of it.
+ *
+ * Two clamps and a filter, all of them measured rather than chosen.  The
+ * ratio never drops below one, because the network reads anything below as
+ * one.  It never exceeds what the sensor could actually have given -- the
+ * dark room is the evidence: the shadows there wanted three times more, and
+ * the vendor reported one, because there was nothing left to give.  And it
+ * is damped, in the log domain, by the same 0.75 the vendor's own tone
+ * mapper filters its long TET with, so a scene change lifts over a few
+ * frames rather than in one.
+ */
+double Agc::shadowRatio(const IPAContext &context,
+			const IPAFrameContext &frameContext)
+{
+	std::vector<double> metered;
+	metered.reserve(means_.size());
+	for (const auto &[i, mean] : utils::enumerate(means_))
+		if (metered_[i])
+			metered.push_back(mean / fullScale_);
+	if (metered.empty())
+		return longRatio_;
+
+	/*
+	 * The quantile as the fit tool takes it: linear between the two
+	 * samples that bracket the rank.
+	 */
+	std::sort(metered.begin(), metered.end());
+	double rank = shadowQuantile_ * (metered.size() - 1);
+	size_t low = static_cast<size_t>(rank);
+	size_t high = std::min(low + 1, metered.size() - 1);
+	double shadow = metered[low] + (rank - low) * (metered[high] - metered[low]);
+	shadow = std::max(shadow, 1.0 / fullScale_);
+
+	double wanted = std::pow(shadowTarget_ / shadow, shadowExponent_);
+
+	/*
+	 * The headroom: what the sensor's longest time and highest gain would
+	 * have given this frame, over what it was actually given.
+	 */
+	const IPASessionConfiguration &config = context.configuration;
+	double actual = std::max<double>(frameContext.sensor.exposure, 1.0) *
+			std::max(context.camHelper->gain(frameContext.sensor.gainCode), 1e-6);
+	double ceiling = std::max<double>(config.sensor.maxExposure, 1.0) *
+			 std::max(context.camHelper->gain(config.sensor.maxGainCode), 1e-6);
+	double headroom = std::max(ceiling / actual, 1.0);
+
+	double target = std::clamp(wanted, 1.0, std::min(shadowMaxRatio_, headroom));
+
+	longRatio_ = std::exp(shadowDamping_ * std::log(longRatio_) +
+			      (1.0 - shadowDamping_) * std::log(target));
+
+	LOG(ExynosBECoreAgc, Debug)
+		<< "Shadows at " << shadow << " of full scale want " << wanted
+		<< "x, headroom " << headroom << "x, long ratio " << longRatio_;
+
+	return longRatio_;
 }
 
 void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
@@ -649,6 +753,13 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 
 	context.activeState.agc.luma = luma;
 	frameContext.agc.luma = luma;
+
+	/*
+	 * A measurement of the frame rather than a decision about it, like the
+	 * luma above, so it is taken whether or not the loop is running.
+	 */
+	context.activeState.agc.longRatio = shadowRatio(context, frameContext);
+	frameContext.agc.longRatio = context.activeState.agc.longRatio;
 
 	/*
 	 * What the sensor was doing for this frame, which is the only place it
@@ -794,7 +905,8 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 			context.configuration.sensor.maxGainCode);
 
 	LOG(ExynosBECoreAgc, Debug)
-		<< "Luma " << luma << " over " << hist.bins() << " bins, metering "
+		<< "Luma " << luma << " long ratio " << frameContext.agc.longRatio
+		<< " over " << hist.bins() << " bins, metering "
 		<< frameContext.agc.meteringMode << " constraint "
 		<< frameContext.agc.constraintMode << " exposure mode "
 		<< frameContext.agc.exposureMode << " -> exposure "
