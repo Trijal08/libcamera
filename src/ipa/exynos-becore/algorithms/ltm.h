@@ -84,8 +84,7 @@ private:
 	void frameBase();
 	void frameCoefficients();
 	void smooth();
-	void cellBases(unsigned int column, unsigned int row,
-		       std::array<double, kLevels> &bases) const;
+	void computeBases();
 	void curve(const std::array<double, kLevels> &bases,
 		   std::array<double, kLevels> &slope,
 		   std::array<double, kLevels> &bias) const;
@@ -134,6 +133,13 @@ private:
 	 * from the wall behind it; see cellBases().
 	 */
 	std::vector<double> base_;
+	/*
+	 * The running sums computeBases() queries: one of the level's weights
+	 * and one of the weighted samples, each with a zero first row and
+	 * column.  Kept between frames only so the allocation is not repeated.
+	 */
+	std::vector<double> weightSum_;
+	std::vector<double> valueSum_;
 
 	std::vector<int32_t> slope_;
 	std::vector<int32_t> bias_;
