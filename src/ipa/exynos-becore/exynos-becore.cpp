@@ -528,6 +528,21 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 		algo->collectMetadata(context_, frameContext, metadata);
 	}
 
+	/*
+	 * On a raw stream the blocks above went into a scratch buffer and are
+	 * about to be thrown away -- there is no back end to send them to. So
+	 * they are reported instead, which is the only way a frame captured raw
+	 * can later be developed through the hardware under the parameters it
+	 * would have had. On the processed path the same bytes go to the
+	 * driver, and reporting them as well would be a second copy of
+	 * something that already arrived somewhere.
+	 */
+	if (!haveBackEnd) {
+		Span<const uint8_t> composed(scratch_.data(), backEnd.bytesused());
+
+		metadata.set(controls::exynos_becore::BackEndParameters, composed);
+	}
+
 	metadataReady.emit(request, metadata, false);
 
 	/* Nothing is sent from the scratch buffer, so it has no length. */
