@@ -102,10 +102,13 @@
  * not a separate decision but the grid's own abscissa: the same grid under two
  * curves is two different tone maps. So this sends the vendor's, which is what
  * the tuning file carries, and places its own levels by inverting the same one
- * -- and because their curve is a function of the requested exposure ratio and
+ * -- and because their curve is a function of the *short* exposure ratio and
  * of nothing in the picture (900 frames of 900 scenes return one curve
  * exactly), sending a constant is exact rather than approximate at the ratio
- * of one their stack always runs at.
+ * of one their stack settles at.  The *long* ratio, which is what their
+ * metering actually moves and what lifts their shadows, moves the grid and
+ * not the curve, so this takes it from the AGC every frame and the axis
+ * stays put.
  *
  * That is not a free choice, and getting it wrong is expensive in a way no
  * grid statistic shows. An earlier version sent `v ** 0.5` instead, picked for
@@ -1119,8 +1122,14 @@ void Ltm::computeBases()
  *
  * The whole of what the frame decides, and it is decided from a histogram --
  * thirteen percentiles of the reduced picture's log-luma, its log-average and
- * its spread, and the exposure ratio the metering asked for, standardised and
- * run through the fitted regression in ltm_curve_model.h.  Nothing about
+ * its spread, and the short exposure ratio, standardised and run through the
+ * fitted regression in ltm_curve_model.h.  The *long* exposure ratio, from the
+ * AGC's shadow metering, chooses the regression: there is one coefficient
+ * table per long ratio the vendor's network was queried at, and the frame's
+ * ratio interpolates between the two nearest in its logarithm.  That axis is
+ * the lever -- on the vendor's phone it runs 1.2x to 8x and takes the settled
+ * grid's mean slope from 0.8 to 2.4 -- and a single regression over it was
+ * tried first and lost most of the within-ratio fit.  Nothing about
  * *where* anything is enters here; the spatial half is entirely the bases,
  * which is what makes this a curve model and the grid bilateral.
  *
@@ -1163,13 +1172,37 @@ void Ltm::frameCoefficients()
 	/* The intercept, which is why there is one column more than features. */
 	feature[LtmCurveModel::kFeatures] = 1.0;
 
+	/*
+	 * Which two tables, and how far between them: linear in the logarithm
+	 * of the long ratio, the way the fit scored itself, and clamped to the
+	 * outermost table beyond the range the network was queried at.
+	 */
+	constexpr unsigned int last = LtmCurveModel::kLongRatioCount - 1;
+	double wanted = std::log(std::max(longRatio_, 1.0));
+	unsigned int lower = 0;
+	double blend = 0.0;
+
+	while (lower < last &&
+	       wanted >= std::log(LtmCurveModel::kLongRatios[lower + 1]))
+		lower++;
+	if (lower < last) {
+		double from = std::log(LtmCurveModel::kLongRatios[lower]);
+		double to = std::log(LtmCurveModel::kLongRatios[lower + 1]);
+		blend = std::clamp((wanted - from) / (to - from), 0.0, 1.0);
+	}
+	unsigned int upper = std::min(lower + 1, last);
+
 	for (unsigned int d = 0; d < kLevels; d++) {
-		levelA_[d] = std::inner_product(feature.begin(), feature.end(),
-						LtmCurveModel::kA[d], 0.0);
-		levelB_[d] = std::inner_product(feature.begin(), feature.end(),
-						LtmCurveModel::kB[d], 0.0);
-		levelC_[d] = std::inner_product(feature.begin(), feature.end(),
-						LtmCurveModel::kC[d], 0.0);
+		auto blended = [&](const double (*table)[kLevels][LtmCurveModel::kColumns]) {
+			double low = std::inner_product(feature.begin(), feature.end(),
+							table[lower][d], 0.0);
+			double high = std::inner_product(feature.begin(), feature.end(),
+							 table[upper][d], 0.0);
+			return (1.0 - blend) * low + blend * high;
+		};
+		levelA_[d] = blended(LtmCurveModel::kA);
+		levelB_[d] = blended(LtmCurveModel::kB);
+		levelC_[d] = blended(LtmCurveModel::kC);
 	}
 }
 
@@ -1252,7 +1285,7 @@ void Ltm::accumulate(unsigned int cell,
 
 void Ltm::process([[maybe_unused]] IPAContext &context,
 		  [[maybe_unused]] const uint32_t frame,
-		  [[maybe_unused]] IPAFrameContext &frameContext,
+		  IPAFrameContext &frameContext,
 		  const exynos_ispfe_stats_buffer *stats,
 		  [[maybe_unused]] ControlList &metadata)
 {
@@ -1261,6 +1294,14 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	bool haveThumbnail = stats &&
 			     (stats->stats_type & EXYNOS_ISPFE_STATS_THUMBNAIL);
 	double gain = 0.0;
+
+	/*
+	 * The AGC metered this frame's grid before this ran -- it is ahead of
+	 * this in the tuning file's order, which is the order process() runs
+	 * -- so the ratio is the frame's own, from the same statistics buffer
+	 * the thumbnail below came out of.
+	 */
+	longRatio_ = std::max(frameContext.agc.longRatio, 1.0);
 
 	/*
 	 * Before the switch, deliberately.  What this writes is the block's
@@ -1336,7 +1377,8 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 
 	LOG(ExynosBECoreLtm, Debug)
 		<< "Grid mean gain " << gain
-		<< " (the vendor's own average 0.75 at exposure ratio one)"
+		<< " (the vendor's own average 0.75 at ratio one, 2.4 at a long "
+		<< "ratio of six), long ratio " << longRatio_
 		<< ", pivot " << std::exp(logPivot_) << " of full scale, bases "
 		<< std::exp(*std::min_element(base_.begin(), base_.end())) << ".."
 		<< std::exp(*std::max_element(base_.begin(), base_.end()))

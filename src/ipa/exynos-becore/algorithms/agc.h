@@ -79,6 +79,16 @@ private:
 	double fullScale_ = 32727.0;
 	bool enabled_ = true;
 
+	double shadowRatio(const IPAContext &context,
+			   const IPAFrameContext &frameContext);
+	/* See the tuning file: what the shadows are, where they should sit. */
+	double shadowQuantile_ = 0.25;
+	double shadowTarget_ = 0.208;
+	double shadowExponent_ = 0.433;
+	double shadowMaxRatio_ = 8.0;
+	double shadowDamping_ = 0.75;
+	double longRatio_ = 1.0;
+
 	/*
 	 * The flicker period this camera starts with, and whether it starts
 	 * avoiding it. Both are the tuning file's, because the mains frequency
