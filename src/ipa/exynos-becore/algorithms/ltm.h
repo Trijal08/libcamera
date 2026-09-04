@@ -63,21 +63,29 @@ private:
 		EXYNOS_ISPFE_RGB_SCALER_TAPS;
 	/* How far the grid's smoothing pass reaches, in cells either side. */
 	static constexpr int kSmoothRadius = 2;
+	/*
+	 * How far the tuning file's guide curve may sit from the model's own
+	 * copy of it, in samples of %EXYNOS_BECORE_LTM_CURVE_ONE.  They are the
+	 * same measurement by two routes and differ in the last bit; anything
+	 * more is a different axis.  See init().
+	 */
+	static constexpr unsigned int kGuideTolerance = 4;
 
 	int readCurve(const ValueNode &node, const char *what, unsigned int points,
 		      unsigned int one, uint16_t *out);
-	void buildGuide();
-	double guide(double value) const;
-	double guideInverse(double coordinate) const;
+	void placeLevels();
+	double guideInverse(const GuideCurve &curve, double coordinate) const;
+	static unsigned int guideDeviation(const GuideCurve &curve);
 	bool reduce(const exynos_ispfe_stats_thumbnail &thumbnail);
 	void fitFilter(unsigned int scaleWidth, unsigned int scaleHeight);
 	void dump(const exynos_ispfe_stats_thumbnail &thumbnail,
 		  uint32_t sequence) const;
+	void dumpGrid(uint32_t sequence) const;
 	void frameBase();
+	void frameCoefficients();
 	void smooth();
 	void cellBases(unsigned int column, unsigned int row,
 		       std::array<double, kLevels> &bases) const;
-	double correction(double base) const;
 	void curve(const std::array<double, kLevels> &bases,
 		   std::array<double, kLevels> &slope,
 		   std::array<double, kLevels> &bias) const;
@@ -89,8 +97,12 @@ private:
 			const std::array<double, kLevels> &bias);
 
 	std::optional<ToneAdjust> toneAdjust_;
+	/*
+	 * The axis the grid is written on, and what is sent to the block.  It
+	 * is the vendor's, checked against the copy the grid's coefficients
+	 * were fitted against; see init().
+	 */
 	std::optional<GuideCurve> guide_;
-	std::optional<GuideCurve> tuningGuide_;
 
 	/*
 	 * The reduced picture, as logarithms of its luma.  Every reader of it
@@ -100,10 +112,21 @@ private:
 	 * cheap.
 	 */
 	std::vector<double> logLuma_;
-	/* The frame's own log-average, which every cell is placed against. */
+	/* The frame's own log-average, and one of the model's features. */
 	double logPivot_ = 0.0;
 	unsigned int mapColumns_ = 0;
 	unsigned int mapRows_ = 0;
+
+	/*
+	 * This frame's curve, as the eight `(A, B, C)` the model predicts: the
+	 * level's gain where a cell sits exactly at its knot, how much of the
+	 * cell's departure from that knot reaches the gain, and the bias.
+	 * Every cell reads the same twenty-four numbers, so what varies across
+	 * the picture is the bases alone.
+	 */
+	std::array<double, kLevels> levelA_{};
+	std::array<double, kLevels> levelB_{};
+	std::array<double, kLevels> levelC_{};
 
 	/*
 	 * This frame's decision: a log-average a cell **and a level**, before
@@ -114,10 +137,8 @@ private:
 
 	std::vector<int32_t> slope_;
 	std::vector<int32_t> bias_;
+	/* Where each level sits in brightness, from @guide_; see placeLevels(). */
 	std::array<double, kLevels> knots_;
-	/* The interval each level's slope is the chord across; see buildGuide(). */
-	std::array<double, kLevels> chordLow_;
-	std::array<double, kLevels> chordHigh_;
 	/* The levels in logarithms, and how far apart they sit there. */
 	std::array<double, kLevels> logKnots_;
 	std::array<double, kLevels> spacing_;
@@ -137,42 +158,43 @@ private:
 	/* Whether the three blocks have been handed back to the driver. */
 	bool disabled_ = false;
 
-	double fullScale_ = 32727.0;
 	/*
 	 * How much of the computed map to apply, where one is all of it and
 	 * zero is the identity grid.  It is the A/B knob rather than a second
-	 * compression: turning it down walks the whole grid back toward doing
-	 * nothing, not toward some other tone curve.
+	 * tone curve: turning it down walks the whole grid back toward doing
+	 * nothing.
 	 */
 	double strength_ = 1.0;
-	/*
-	 * How much of the frame's range survives, in stops per stop about the
-	 * pivot.  One is the identity; this is the one number that says how
-	 * strong the tone mapping is.
-	 */
-	double compression_ = 0.55;
-	/*
-	 * How far from a cell's own base its correction still applies, in nats
-	 * of brightness -- two stops.  It is what makes the grid bilateral
-	 * rather than a spatially varying curve, and what stops a sky cell's
-	 * correction reaching a dark treetop in the same cell.
-	 */
-	/*
-	 * How wide each level's splat is, as a multiple of that level's own
-	 * spacing.  Narrow separates a dark object from a bright background
-	 * cleanly; wide lets a cell's correction bleed across brightnesses,
-	 * which is the halo.  0.4 puts an indoor wall's spread at the untouched
-	 * picture's; see cellBases().
-	 */
-	double splat_ = 0.4;
-	/* How far a level may be pulled down and pushed up; see correction(). */
-	double maxDarkening_ = 0.4;
-	double maxLift_ = 1.2;
 	double filter_ = 0.35;
-	double guideExponent_ = 0.5;
-	/* Whether the exponent field is smoothed across cells; see smooth(). */
+	/*
+	 * The exposure the metering asked for over the exposure the frame got,
+	 * which is how hard the vendor's tone mapper is told to lift: it takes
+	 * their grid's mean gain from 0.75 to 7.02 across ratios one to ten.
+	 *
+	 * **Fixed at one, and not a knob**, because the guide curve moves with
+	 * it -- their curve is a function of this ratio and of nothing in the
+	 * picture -- so a setting that changed the grid without changing the
+	 * axis would put every level's transform on the wrong brightness, which
+	 * is exactly the mistake placeLevels() exists to prevent and would be
+	 * silent.  Driving it needs the curve for the ratio driven; the curves
+	 * for one, two and four are measured, and their near-law
+	 * `g_r(v) = g_1(v * r)` is close but not exact.
+	 *
+	 * One is also what the vendor runs at: the short TET that sets it is
+	 * absent on every frame of every capture intent -- preview, still,
+	 * record and video snapshot alike -- and a zero short TET makes the
+	 * long one inert too.
+	 */
+	double tetRatio_ = 1.0;
+	/* Whether the field of bases is smoothed across cells; see smooth(). */
 	bool smoothing_ = true;
 	bool enabled_ = true;
+	/*
+	 * Whether a grid is computed at all.  Off leaves the two curves running
+	 * over the driver's identity grid, which is what every mainline picture
+	 * was until this algorithm existed -- and init() turns it off when the
+	 * tuning file's axis is not the one the model describes.
+	 */
 	bool gridEnabled_ = true;
 	bool testPattern_ = false;
 };

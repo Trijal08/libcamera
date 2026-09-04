@@ -22,18 +22,18 @@ controls:
 
         Defaults to disabled.
 
-  - LocalToneMappingCompression:
+  - LocalToneMappingStrength:
       type: float
       direction: inout
       description: |
-        How much of the frame's brightness range the local tone mapper keeps,
-        in stops per stop about the frame's own log-average brightness.
+        How much of the local tone mapper's computed map is applied.
 
-        One is the identity: every region is left alone and the block does
-        nothing. Below it each region is moved toward that average -- regions
-        darker than it are lifted, brighter ones pulled down -- so a smaller
-        value is a more strongly compressed picture, with the shadows and the
-        highlights each brought further in. It changes range, not brightness:
-        a region already at the frame's average is untouched at any setting.
+        Zero is the identity: every region keeps unity gain and no offset, and
+        the block does nothing, which is the same picture switching the mapper
+        off gives. One applies the map as computed. In between each region's
+        transform is walked back toward doing nothing, so this fades the whole
+        effect rather than trading one tone curve for another -- what changes
+        with it is how much of the frame's range is compressed and how much
+        local contrast is recovered, not the brightness the exposure chose.
 
-        Values outside 0.1 to 1.0 are clamped.
+        Values outside 0.0 to 1.0 are clamped.
