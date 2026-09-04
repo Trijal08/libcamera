@@ -39,7 +39,7 @@ controls:
         Values outside 0.0 to 1.0 are clamped.
 
   - BackEndParameters:
-      type: uint8_t
+      type: uint32_t
       direction: out
       size: [n]
       description: |
@@ -50,6 +50,17 @@ controls:
         tone curves, the chroma lattice, the tone mapper's grid and the four
         tuning-tree blocks -- with its header, so it can be sent back as it
         stands.
+
+        **Words rather than bytes, and that is not cosmetic.** A serialised
+        control value carries its element count in a `uint16_t`
+        (`ipa_control_value_entry`), so an array of more than 65,535 elements
+        is truncated on the way across the IPC and every entry after it in the
+        list reads at the wrong offset -- which drops the *whole* frame's
+        metadata, with one line about a "bad data, entry offset mismatch" to
+        say so. The first frame of a session is exactly the frame that carries
+        every block, because nothing has been sent before it to be a delta
+        against: 71,832 bytes on this camera. As words that is 17,958
+        elements, and the headroom becomes 262,140 bytes.
 
         **Reported on a raw stream only**, and that is the whole reason it
         exists. A raw capture has no back end, so every one of those decisions
@@ -62,3 +73,25 @@ controls:
         Its layout is a kernel uapi that is not a stable interface. Treat it as
         opaque and carry it whole; do not parse it against a header this was
         not built beside.
+
+  - FrontEndParameters:
+      type: uint32_t
+      direction: out
+      size: [n]
+      description: |
+        The parameters the IPA composed for this frame's front end, verbatim:
+        the white balance gains, what the metering grids count, the lens
+        shading grid and the scaler's filter.
+
+        **Reported on a raw stream only**, for a different reason from
+        `BackEndParameters`. These *are* sent to the hardware on that path --
+        but the two stages that change pixels, the white balance and the
+        shading correction, run downstream of the receiver's raw write and so
+        do not reach the raw buffer at all. A raw frame is uncorrected sensor
+        data, and this is what would have corrected it: without the grid,
+        a corner of this lens reads about a sixth of its centre.
+
+        Words rather than bytes for the same reason as `BackEndParameters`.
+
+        Its layout is a kernel uapi that is not a stable interface. Treat it as
+        opaque and carry it whole.

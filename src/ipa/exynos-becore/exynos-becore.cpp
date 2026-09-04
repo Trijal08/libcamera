@@ -114,6 +114,9 @@ protected:
 
 private:
 	void setControls();
+	void reportParams(ControlList &metadata,
+			  const Control<Span<const uint32_t>> &control,
+			  const uint8_t *data, size_t bytes);
 	int describeSensor(const IPACameraSensorInfo &info,
 			   const ControlInfoMap &controls);
 	void describeLens(const ControlInfoMap &controls);
@@ -452,6 +455,46 @@ void IPAExynosBECore::queueRequest(uint32_t request, const ControlList &controls
 	}
 }
 
+/*
+ * A parameters buffer, reported as metadata.
+ *
+ * As **words**, because a serialised control value carries its element count
+ * in a `uint16_t`: an array longer than 65,535 elements is truncated crossing
+ * the IPC and every later entry in the list then reads at the wrong offset, so
+ * the whole frame's metadata is dropped rather than one control. The frame
+ * that carries every block is the first of a session -- nothing has been sent
+ * for it to be a delta against -- and that is 71,832 bytes here, which as
+ * bytes would be past the limit and as words is 17,958 elements.
+ *
+ * The buffer is a header of two `__u32` followed by blocks the uapi declares
+ * `aligned(8)`, so its length is always a multiple of four; the check is here
+ * because a layout change that broke that would otherwise report a buffer one
+ * to three bytes short.
+ */
+void IPAExynosBECore::reportParams(ControlList &metadata,
+				   const Control<Span<const uint32_t>> &control,
+				   const uint8_t *data, size_t bytes)
+{
+	constexpr size_t kMaxElements = 65535;
+
+	if (bytes % sizeof(uint32_t)) {
+		LOG(IPAExynosBECore, Error)
+			<< "A parameters buffer of " << bytes
+			<< " bytes is not a whole number of words";
+		return;
+	}
+	if (bytes / sizeof(uint32_t) > kMaxElements) {
+		LOG(IPAExynosBECore, Error)
+			<< "A parameters buffer of " << bytes
+			<< " bytes is past what a control can carry";
+		return;
+	}
+
+	metadata.set(control,
+		     Span<const uint32_t>(reinterpret_cast<const uint32_t *>(data),
+					  bytes / sizeof(uint32_t)));
+}
+
 /* The parameters for one frame, and the metadata describing it. */
 void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 				 uint32_t frontEndBufferId)
@@ -538,9 +581,22 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 	 * something that already arrived somewhere.
 	 */
 	if (!haveBackEnd) {
-		Span<const uint8_t> composed(scratch_.data(), backEnd.bytesused());
+		reportParams(metadata,
+			     controls::exynos_becore::BackEndParameters,
+			     scratch_.data(), backEnd.bytesused());
 
-		metadata.set(controls::exynos_becore::BackEndParameters, composed);
+		/*
+		 * And the front end's, for a different reason: those blocks do
+		 * reach the hardware on this path, but the two of them that
+		 * change pixels -- the white balance and the shading grid --
+		 * run downstream of the receiver's raw write. So the frame in
+		 * the application's hands has had neither applied, and this is
+		 * what would have applied them.
+		 */
+		reportParams(metadata,
+			     controls::exynos_becore::FrontEndParameters,
+			     front->second.planes()[0].data(),
+			     frontEnd.bytesused());
 	}
 
 	metadataReady.emit(request, metadata, false);
