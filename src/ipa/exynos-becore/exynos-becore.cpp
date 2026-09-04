@@ -126,11 +126,12 @@ private:
 	uint32_t frame_ = 0;
 	bool haveFrame_ = false;
 	/*
-	 * Whether this stream has a back end at all.  A raw stream does not;
-	 * configure() is told, and both fillParams() and processStats() skip
-	 * the algorithms whose block would have gone in its buffer.
+	 * Whether this stream has a back end at all.  A raw stream does not,
+	 * and its block writes go into @scratch_ instead -- see fillParams()
+	 * for why they are not simply skipped.
 	 */
 	bool haveBackEnd_ = true;
+	std::vector<uint8_t> scratch_;
 
 	/* What was last written to the sensor, so that nothing is rewritten. */
 	int32_t sentExposure_ = 0;
@@ -472,28 +473,40 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 	frameContext.sensor.exposure = context_.activeState.agc.exposure;
 	frameContext.sensor.gainCode = context_.activeState.agc.gainCode;
 
-	std::optional<BECoreParams> backEnd;
-	if (haveBackEnd)
-		backEnd.emplace(it->second.planes()[0]);
+	/*
+	 * A raw stream has no back-end buffer to send, and every algorithm
+	 * still runs into a scratch one.
+	 *
+	 * Skipping those algorithms instead was the obvious thing and it is
+	 * wrong, because prepare() is where an algorithm *decides*: Ccm
+	 * interpolates the frame's colour matrix there and only then writes
+	 * its block, and collectMetadata() reports what it decided. Skip the
+	 * algorithm and the frame loses the matrix, which is exactly what a
+	 * raw capture needs -- a DNG written from a skipped Ccm carries the
+	 * identity, and nothing downstream can tell that it is a placeholder.
+	 *
+	 * So the block writes go somewhere that is thrown away, and every
+	 * algorithm keeps working the way it does on the processed path. What
+	 * that costs is the arithmetic of blocks nothing will read, which is
+	 * a millisecond of tone-mapping grid.
+	 */
+	/*
+	 * The blocks *and* the buffer header they are written after, because
+	 * the writer starts at `offsetof(v4l2_isp_params_buffer, data)` and
+	 * the driver's own allocation includes it. Sized without it, the tone
+	 * mapper's 96 KiB grid runs off the end and libipa aborts the IPA.
+	 */
+	if (!haveBackEnd && scratch_.empty())
+		scratch_.resize(sizeof(struct v4l2_isp_params_buffer) +
+				EXYNOS_BECORE_PARAMS_MAX_SIZE);
+
+	BECoreParams backEnd(haveBackEnd ? it->second.planes()[0]
+					 : Span<uint8_t>(scratch_));
 	ISPFEParams frontEnd(front->second.planes()[0]);
-	ExynosBECoreParams params{ haveBackEnd ? &*backEnd : nullptr, &frontEnd };
+	ExynosBECoreParams params{ &backEnd, &frontEnd };
 
-	for (const auto &a : algorithms()) {
-		Algorithm *algo = static_cast<Algorithm *>(a.get());
-
-		/*
-		 * A raw stream has a front end and no back end, so a block that
-		 * lives in the back end's buffer has nowhere to go. Skipping
-		 * the algorithm rather than handing it a null buffer is what
-		 * keeps it from having to know: the tone mapper's grid alone
-		 * costs more than every front-end algorithm together, and it
-		 * would be computed for a block that is not running.
-		 */
-		if (!params.backEnd && algo->backEndOnly_)
-			continue;
-
+	for (const auto &algo : algorithms())
 		algo->prepare(context_, request, frameContext, &params);
-	}
 
 	/*
 	 * Collected here rather than in process(), because this is the frame
@@ -509,7 +522,8 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 
 	metadataReady.emit(request, metadata);
 
-	paramsComputed.emit(request, haveBackEnd ? backEnd->bytesused() : 0,
+	/* Nothing is sent from the scratch buffer, so it has no length. */
+	paramsComputed.emit(request, haveBackEnd ? backEnd.bytesused() : 0,
 			    frontEnd.bytesused());
 }
 
@@ -561,10 +575,6 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 
 	for (const auto &a : algorithms()) {
 		Algorithm *algo = static_cast<Algorithm *>(a.get());
-
-		/* As in fillParams(): nothing for a back-end block to act on. */
-		if (!haveBackEnd_ && algo->backEndOnly_)
-			continue;
 
 		algo->process(context_, request, frameContext, stats, metadata);
 	}
