@@ -16,16 +16,16 @@
  * sampled at eight levels of brightness. With unity gain and zero bias in every
  * one of them -- which is what the driver writes and what the vendor's own
  * cold-start state is -- the block is an identity and both curves are inert.
- * This computes one per frame, from the front end's own reduced picture of the
- * frame -- the 256 x 192 linear-RGB thumbnail the statistics buffer carries --
- * as a spatially varying gamma. That stage's resampling filter is this
- * algorithm's too, because the picture has no other reader.
+ * This computes one per frame from the front end's own reduced picture of the
+ * frame -- the 256 x 192 linear-RGB thumbnail the statistics buffer carries.
+ * That stage's resampling filter is this algorithm's too, because the picture
+ * has no other reader.
  *
  * **The grid compresses range; it does not enhance contrast.** That distinction
  * is the whole of this algorithm, and what it replaces -- clip-limited local
- * histogram equalisation -- got it backwards, measurably [HW 2026-09-02,
- * research/data/camera-ltm-comparison-2026-09-02]. Equalisation hands out
- * output range in proportion to how many pixels sit at a brightness, so in a
+ * histogram equalisation -- got it backwards, measurably [HW 2026-09-02].
+ * Equalisation hands out output range in proportion to how many pixels sit at
+ * a brightness, so in a
  * frame that is mostly bright the shadows are few pixels, are handed almost
  * none of it, and come back darker than they went in: on a sunlit scene it put
  * 3% of the frame at code 0 and 2% at 255, with the shaded ground solid black.
@@ -38,49 +38,84 @@
  * top 1% *down* from 172 to 147. That is range compression, and it is what a
  * tone mapper is for.
  *
- * So: take the frame's log-average brightness as the pivot and each cell's own
- * log-average as its base. A compressed frame would put that base at
- * `pivot * (base / pivot) ** k`, and the exponent that does that to the cell
- * while fixing both ends of the range is `a = log(target) / log(base)`. Below
- * the pivot `a < 1`, which lifts; above it `a > 1`, which pulls down; at it `a`
- * is one and the cell is left alone. Local contrast within a cell is scaled by
- * `a`, which stays near unity for the cells that hold most of a picture.
+ * So: each cell gets a base **per level** -- the log-average of a window around
+ * it, weighted by how near each sample's own brightness is to that level's --
+ * so a cell straddling an edge yields one base for the dark side and another
+ * for the bright one, and the grid's third axis carries the thing that matters.
+ * That much is cellBases() and it is unchanged. What a level does with its
+ * base is
  *
- * `v ** a` is monotone and fixes 0 and 1, and for a lifting cell it is concave,
- * which makes every bias positive -- so a lifting cell cannot drive a pixel
- * below black however the hardware interpolates between its levels.
+ *     slope(c, d) = A(d) + B(d) * (base(c, d) - knot(d))
+ *     bias(c, d)  = C(d)
  *
- * **It is not edge-aware, and on a horizon that is not a detail** [HW
- * 2026-09-02]. The grid's third axis can carry a different transform per
- * brightness and a curve fitted to a whole cell does not use it, so a cell gets
- * one exponent for everything in it -- and an exponent that is right for the
- * cell's base is badly wrong far from it. A sky cell takes `a` near 2, which is
- * right for the sky and multiplies a dark treetop in the same cell by 0.02.
- * An earlier version of this comment claimed no cell could crush a shadow that
- * was not already one; what the shape guarantees is only that it cannot reach
- * *negative*, which is a much smaller claim than it was making.
+ * where A, B and C are twenty-four numbers a frame, predicted from statistics
+ * of the reduced picture by the fitted model in ltm_curve_model.h.
  *
- * Against the vendor's 27 captured grids on their own statistic, this grid
- * moves as fast along the level axis as theirs does -- 0.202 against 0.201 --
- * and **4.5x too fast down rows**, 0.070 against 0.0156. That is the same
- * failure measured: the variation that belongs in the curve is being spent on
- * space. So the exponent has to become a function of the level as well as of
- * the cell -- the cell's own near its base, the frame's global compression
- * curve away from it -- which is what the third axis is for and what the vendor
- * uses it for. `docs/subsystems/camera/open.md` carries that as the next step.
+ * **Three earlier shapes each pinned something this one frees**, and what says
+ * so is the vendor's own tone mapper rather than an argument: its network runs
+ * on the phone under a root harness, so its grid for any thumbnail is an
+ * answer, and 54,000 of those answers over a corpus of photographs are what
+ * this was fitted and scored against.
+ *
+ * `A(d)` is the frame's global tone curve, free at every level. Every earlier
+ * version made the whole grid `exp(k * (base - pivot))` for a single scalar
+ * `k`, which is monotone in the base -- and a cell's bases rise with the level,
+ * so the gain could only fall as the guide brightened. The vendor's profile is
+ * a hump, averaging
+ *
+ *     0.106  0.456  0.802  0.931  0.979  0.961  0.897  0.766
+ *
+ * peaking at level 3 to 5, and **not one frame of 200 is monotone
+ * non-increasing**. Fitted per frame, the previous shape's own profile
+ * correlated **-0.955** with the vendor's: right in magnitude and inverted in
+ * shape, which is four rounds of tuning that never produced a picture anyone
+ * was happy with, and it is why the recurring complaint was a horizon darkened
+ * under a bright sky.
+ *
+ * `B(d)` is the local half, free of `A`. The split was already there and had
+ * been introduced deliberately -- `exp(k * (base - pivot))` factors exactly
+ * into `exp(k * (knot - pivot)) * exp(k * (base - knot))`, a global curve times
+ * a local term -- but both halves were driven by the same `k`. Here the local
+ * term carries its own strength at each level, and it vanishes for a
+ * featureless region, whose base is its own knot.
+ *
+ * `C(d)` is the bias, which was identically zero on the vendor's offsets being
+ * "about 13%" of their gains. That whole-grid average hides a monotone
+ * dependence on the level: their bias is about 1% of the output at level 2 and
+ * **24% at level 7**, so a grid without one cannot reproduce the highlight end
+ * at all. The driver does not stand in the way -- it range-checks magnitude
+ * and nothing else -- and 40% of the vendor's own level-0 slopes are negative,
+ * which is why nothing here clamps a slope at zero.
+ *
+ * On held-out frames this explains **0.29** of the vendor's scene-dependent
+ * grid variance at exposure ratio one, where the shape it replaces explained
+ * `0.018`. The ceiling of this same form, with `A`, `B` and `C` fitted per
+ * frame against the answer instead of predicted from a histogram, is `0.72`;
+ * a distilled convolutional student reaches `0.83` and needs a runtime that
+ * this does not. In pictures the gap is much smaller than those suggest,
+ * because what a viewer sees is dominated by the global level and the curve's
+ * shape: over seven scenes this recovers 80% of the vendor's local-contrast
+ * lift against the student's 96%, and raises local contrast in seven of seven
+ * where the previous shape raised it in one.
  *
  * The *guide curve* says where those eight levels sit in brightness, so it is
- * not a separate decision: a grid built against one curve is a different tone
- * map under another. So the two are built together here rather than the curve
- * coming from the tuning file -- what the tuning file's curve was is the
- * vendor's own inference output, kept and used only when this algorithm is not
- * computing a grid, where it is measurably inert.
+ * not a separate decision but the grid's own abscissa: the same grid under two
+ * curves is two different tone maps. So this sends the vendor's, which is what
+ * the tuning file carries, and places its own levels by inverting the same one
+ * -- and because their curve is a function of the requested exposure ratio and
+ * of nothing in the picture (900 frames of 900 scenes return one curve
+ * exactly), sending a constant is exact rather than approximate at the ratio
+ * of one their stack always runs at.
  *
- * The vendor's own answer is not reproducible: their grid is HDRnet V2
- * inference in a proprietary library, with no arithmetic fallback anywhere.
- * What their 27 captured grids give is a yardstick -- they average 0.81x unity
- * gain, so the block pulls down on average -- and this algorithm reports its
- * own mean gain against it.
+ * That is not a free choice, and getting it wrong is expensive in a way no
+ * grid statistic shows. An earlier version sent `v ** 0.5` instead, picked for
+ * being exactly invertible. Rendering the same grid under the two curves moves
+ * the mean level of a picture from 74.4 to 62.7 of 255 -- more than the whole
+ * difference between this algorithm and the one it replaces -- because the
+ * vendor's curve spends four of its eight levels below 8% brightness and a
+ * square root spends four above 18%, so every level's transform lands on the
+ * wrong part of the picture. init() therefore checks the tuning file's curve
+ * against the model's own copy and refuses to build a grid if they differ.
  */
 
 #include "ltm.h"
@@ -88,12 +123,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include <libcamera/base/log.h>
 
 #include <libcamera/control_ids.h>
+
+#include "ltm_curve_model.h"
 
 namespace libcamera {
 
@@ -131,22 +169,42 @@ constexpr unsigned int kMinSamples = 32;
 constexpr double kLumaFloor = 1.0 / 1024.0;
 
 /*
- * The largest `2 * u**2 / r**2 - 1` weighted by the Gaussian, which is what
- * bounds how far the local half may be turned up before a curve folds back.
+ * How far a level's transform may go, and neither end is a taste.
  *
- * `T(v) = v * exp(D(v))` rises everywhere while `1 + v * D'(v) > 0`.  For the
- * global half that derivative is exactly `k - 1`, so it is monotone for any
- * positive `k`.  The local half contributes `local * (k - 1) * w * (2u^2/r^2 -
- * 1)` with `u = ln v - ln base`, whose largest value is at `u^2 = r^2` and is
- * `2 / e`.  So the pair rises everywhere while
+ * The model is a linear regression on a histogram, so a frame unlike anything
+ * it was fitted on extrapolates rather than saturating, and the grid carries
+ * **one quantisation step for the whole frame**: a single runaway point costs
+ * every other point most of its precision.  These bound the extrapolation at
+ * a little past what the vendor's own tone mapper does, which over the corpus
+ * spans -0.58 to 1.28 at exposure ratio one and -2.86 to 5.81 at ratio four.
  *
- *     (1 - k) * (1 + kLocalBound * local) < 1
- *
- * and `local` is clamped to whatever satisfies it.  Past that a cell's curve
- * folds back on itself, the driver refuses the block, and the picture is gone
- * rather than merely wrong -- which is why this is computed and not chosen.
+ * The lower bound is negative on purpose.  40% of the vendor's level-0 slopes
+ * are, the level-0 pair being a signed affine map on an already-crushed value
+ * rather than a gain, and the driver checks magnitude alone.
  */
-constexpr double kLocalBound = 0.7358;
+constexpr double kSlopeMin = -4.0;
+constexpr double kSlopeMax = 8.0;
+constexpr double kBiasLimit = 1.0;
+
+/*
+ * One percentile of an already sorted field, between its two neighbours.
+ *
+ * The linear interpolation the model was fitted through, so the position is
+ * `(n - 1) * p / 100` and not one of the half-open conventions: a percentile
+ * computed a different way is a different feature, and the coefficients would
+ * be for a quantity this no longer computes.
+ */
+double percentileOf(const std::vector<double> &sorted, double percent)
+{
+	double position = (sorted.size() - 1) * percent / 100.0;
+	size_t low = static_cast<size_t>(position);
+	double fraction = position - static_cast<double>(low);
+
+	if (low + 1 >= sorted.size())
+		return sorted.back();
+
+	return sorted[low] + fraction * (sorted[low + 1] - sorted[low]);
+}
 
 /*
  * The linear-RGB scaler's resampling filter.
@@ -367,58 +425,32 @@ int Ltm::readCurve(const ValueNode &node, const char *what,
 }
 
 /*
- * The guide curve this algorithm sends, and the level positions that go with it.
+ * Where the eight levels sit in brightness, from the curve that places them.
  *
- * A power law, and it has to be one this algorithm can invert exactly: the
- * levels sit at guide values `d / (levels - 1)`, so where they sit in
- * brightness is the curve's inverse at those points, and every value the grid
- * carries is computed there.
+ * The grid's third axis is indexed by the *guide curve's output*, so a level is
+ * not a brightness until a curve is fixed: it is that curve's inverse at
+ * `d / (levels - 1)`. Everything the grid carries is computed at those
+ * brightnesses, which is why this and the curve are one decision and not two.
  *
- * The exponent is the one thing chosen rather than derived. Half puts the
- * levels at the squares of their guide coordinates -- four of the eight below
- * 20% brightness, and the top one spanning the highlights that a bright sky
- * lives in -- and of the spacings tried against the captured grids it is the
- * one under which the vendor's own numbers describe a rising curve most often
- * (99.2% of level steps, against 96.8% for evenly spaced levels).
+ * Two ends need saying rather than assuming, and both are the vendor's curve
+ * being a real measured thing rather than a tidy one. It opens at 0.053, so
+ * the lowest level is never reached exactly and clamps to the darkest
+ * brightness this arithmetic admits; and it stops at 0.99908 rather than one,
+ * so the top level clamps to full scale. Neither is a degeneracy -- the block
+ * interpolates from whatever coordinate the curve does produce, and a level
+ * below the curve's start still reaches the picture through that
+ * interpolation.
  *
- * It is deliberately *not* the vendor's curve. Theirs starts at 0.053 rather
- * than at zero, so its first level is unreachable and its second covers the
- * darkest one percent of the range; that is a sensible shape for the network
- * that was trained against it and a poor one for anything that has to invert it.
+ * It runs once per stream where curve() runs 768 times a frame.
  */
-void Ltm::buildGuide()
+void Ltm::placeLevels()
 {
-	GuideCurve curve;
+	const GuideCurve &curve = *guide_;
 
-	for (unsigned int i = 0; i < EXYNOS_BECORE_LTM_CURVE_POINTS; i++) {
-		double x = static_cast<double>(i) /
-			   (EXYNOS_BECORE_LTM_CURVE_POINTS - 1);
-		double y = guide(x);
-
-		curve[i] = static_cast<uint16_t>(
-			std::lround(std::clamp(y, 0.0, 1.0) *
-				    EXYNOS_BECORE_LTM_CURVE_ONE));
-		/* The driver refuses a zero sample, and so does the block. */
-		curve[i] = std::max<uint16_t>(curve[i], 1);
-		if (i)
-			curve[i] = std::max(curve[i], curve[i - 1]);
-	}
-
-	guide_ = curve;
-
-	/*
-	 * Where each level sits, and the interval its slope is the chord
-	 * across.  All three are the guide curve's inverse at fixed points, so
-	 * they are the stream's rather than the frame's -- and curve() runs 768
-	 * times a frame, where this runs once.
-	 */
 	for (unsigned int d = 0; d < kLevels; d++) {
-		double step = 0.5 / (kLevels - 1);
 		double p = static_cast<double>(d) / (kLevels - 1);
 
-		knots_[d] = guideInverse(p);
-		chordLow_[d] = guideInverse(std::max(p - step, 0.0));
-		chordHigh_[d] = guideInverse(std::min(p + step, 1.0));
+		knots_[d] = guideInverse(curve, p);
 		logKnots_[d] = std::log(std::max(knots_[d], kLumaFloor));
 	}
 
@@ -436,14 +468,61 @@ void Ltm::buildGuide()
 	}
 }
 
-double Ltm::guide(double value) const
+/*
+ * The brightness at which a curve first reaches a guide coordinate.
+ *
+ * The curve is its output at %EXYNOS_BECORE_LTM_CURVE_POINTS evenly spaced
+ * inputs and readCurve() has already established that it does not decrease, so
+ * this is a scan and a linear interpolation.  *First* reaches, deliberately:
+ * a curve that saturates -- which the vendor's does at higher exposure ratios
+ * -- holds a coordinate over a whole range of brightnesses, and the bottom of
+ * that range is the one the levels below it are placed against.
+ */
+double Ltm::guideInverse(const GuideCurve &curve, double coordinate) const
 {
-	return std::pow(std::clamp(value, 0.0, 1.0), guideExponent_);
+	unsigned int points = EXYNOS_BECORE_LTM_CURVE_POINTS;
+	double target = std::clamp(coordinate, 0.0, 1.0) *
+			EXYNOS_BECORE_LTM_CURVE_ONE;
+
+	if (target <= curve[0])
+		return 0.0;
+
+	for (unsigned int i = 1; i < points; i++) {
+		double low = curve[i - 1];
+		double high = curve[i];
+
+		if (high < target)
+			continue;
+
+		return (static_cast<double>(i - 1) +
+			(high > low ? (target - low) / (high - low) : 0.0)) /
+		       (points - 1);
+	}
+
+	return 1.0;
 }
 
-double Ltm::guideInverse(double coordinate) const
+/*
+ * How far the curve the tuning file carries is from the one the grid assumes.
+ *
+ * In samples of %EXYNOS_BECORE_LTM_CURVE_ONE, as the largest single deviation.
+ * The two come from the same measurement by different routes -- the tuning's
+ * from the block's own captured registers, the model's from the same node's
+ * float output rounded -- so they agree to a last bit rather than exactly,
+ * and the check has to be a tolerance.
+ */
+unsigned int Ltm::guideDeviation(const GuideCurve &curve)
 {
-	return std::pow(std::clamp(coordinate, 0.0, 1.0), 1.0 / guideExponent_);
+	unsigned int worst = 0;
+
+	for (unsigned int i = 0; i < EXYNOS_BECORE_LTM_CURVE_POINTS; i++) {
+		int model = LtmCurveModel::kGuideCurve[i];
+		int difference = std::abs(static_cast<int>(curve[i]) - model);
+
+		worst = std::max(worst, static_cast<unsigned int>(difference));
+	}
+
+	return worst;
 }
 
 int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
@@ -465,9 +544,19 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 		<< toneAdjust.front() << ".." << toneAdjust.back();
 
 	/*
-	 * The tuning's guide curve is optional, and absence is not a degraded
-	 * mode -- it is what every tuning file said until the curve was
-	 * recovered, and it leaves the driver's identity ramp in place.
+	 * The guide curve, and it is the *axis the grid is written on* rather
+	 * than a second grade -- so it is checked against the one the grid's
+	 * coefficients were fitted against and not merely read.
+	 *
+	 * The tuning file is where it belongs: it is the vendor's own captured
+	 * register content, and it is byte-identical on all three cameras
+	 * because their tone mapper's curve is a function of the requested
+	 * exposure ratio and of nothing in the picture -- 900 frames of 900
+	 * different scenes return one curve exactly. A tuning file that carries
+	 * a different one is describing a different axis, and a grid on the
+	 * wrong axis is worse than none: measured, sending this grid under a
+	 * `v ** 0.5` curve instead of this one costs more than the whole
+	 * difference between this algorithm and the one it replaced.
 	 */
 	const ValueNode &node = tuningData["guide_curve"];
 
@@ -478,58 +567,67 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 		if (ret)
 			return ret;
 
-		tuningGuide_ = guide;
+		unsigned int deviation = guideDeviation(guide);
+
+		if (deviation > kGuideTolerance) {
+			LOG(ExynosBECoreLtm, Error)
+				<< "The tuning's guide curve is " << deviation
+				<< " of " << EXYNOS_BECORE_LTM_CURVE_ONE
+				<< " from the one the grid model was fitted "
+				<< "against, so the grid would be written on "
+				<< "an axis it does not describe; sending the "
+				<< "curve alone";
+			gridEnabled_ = false;
+		}
+
+		guide_ = guide;
+	} else if (gridEnabled_) {
+		/*
+		 * Only reachable from a tuning file written before the curve
+		 * was recovered.  The model carries its own copy, so the grid
+		 * still has an axis -- and saying so is better than quietly
+		 * leaving the driver's identity ramp under a real grid.
+		 */
+		GuideCurve fallback;
+
+		std::copy(std::begin(LtmCurveModel::kGuideCurve),
+			  std::end(LtmCurveModel::kGuideCurve),
+			  fallback.begin());
+		guide_ = fallback;
+		LOG(ExynosBECoreLtm, Warning)
+			<< "No guide curve in the tuning file; using the "
+			<< "grid model's own copy of the vendor's";
 	}
 
-	fullScale_ = tuningData["gridFullScale"].get<double>(fullScale_);
+	/*
+	 * The two that are left.  The guide exponent, the splat width and the
+	 * thumbnail's full scale used to be here too, and they are now the
+	 * model's: each of them decides what a base *is*, and the fitted
+	 * coefficients only mean anything against the bases they were fitted
+	 * on.  Trying another value is a refit, not a setting.
+	 */
 	strength_ = tuningData["localStrength"].get<double>(strength_);
-	compression_ = tuningData["localCompression"].get<double>(compression_);
-	splat_ = tuningData["localSplat"].get<double>(splat_);
-	maxDarkening_ = tuningData["localMaxDarkening"].get<double>(maxDarkening_);
-	maxLift_ = tuningData["localMaxLift"].get<double>(maxLift_);
 	filter_ = tuningData["localFilter"].get<double>(filter_);
-	guideExponent_ = tuningData["guideExponent"].get<double>(guideExponent_);
 
 	strength_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_STRENGTH", strength_),
 			       0.0, 1.0);
-	/*
-	 * One at the top is the identity -- a frame compressed by nothing --
-	 * and the useful range is below it. Zero would map every cell's base
-	 * onto the pivot, which is a flat picture rather than a compressed one.
-	 */
-	compression_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_COMPRESSION",
-					  compression_), 0.1, 1.0);
-	splat_ = std::max(readEnv("EXYNOS_BECORE_LTM_SPLAT", splat_), 0.05);
-	maxDarkening_ = std::max(readEnv("EXYNOS_BECORE_LTM_DARKEN",
-					 maxDarkening_), 0.0);
-	maxLift_ = std::max(readEnv("EXYNOS_BECORE_LTM_LIFT", maxLift_), 0.0);
 	filter_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_FILTER", filter_),
 			     0.0, 1.0);
-	guideExponent_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_GUIDE_EXPONENT",
-					    guideExponent_), 0.1, 1.0);
-
-	if (fullScale_ <= 0.0) {
-		LOG(ExynosBECoreLtm, Error)
-			<< "The grid full scale has to be positive";
-		return -EINVAL;
-	}
-
 	if (gridEnabled_) {
-		buildGuide();
+		placeLevels();
 		slope_.assign(kCells, EXYNOS_BECORE_LTM_GRID_ONE);
 		bias_.assign(kCells, 0);
 		LOG(ExynosBECoreLtm, Info)
 			<< "Local tone mapping: " << kColumns << "x" << kRows
 			<< "x" << kLevels << " grid"
 			<< (smoothing_ ? ", smoothed" : ", unsmoothed")
-			<< ", guide v^" << guideExponent_
-			<< ", compression " << compression_
+			<< ", splat " << LtmCurveModel::kSplat
 			<< ", strength " << strength_
-			<< ", splat " << splat_
-			<< ", darken " << maxDarkening_ << " lift " << maxLift_
-			<< ", filter " << filter_;
-	} else {
-		guide_ = tuningGuide_;
+			<< ", filter " << filter_
+			<< ", TET ratio " << tetRatio_ << ", levels at "
+			<< knots_[0] << " " << knots_[1] << " " << knots_[2]
+			<< " " << knots_[3] << " " << knots_[4] << " "
+			<< knots_[5] << " " << knots_[6] << " " << knots_[7];
 	}
 
 	if (guide_)
@@ -557,8 +655,8 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 	 * advertised is the one queueRequest() clamps to, so an application
 	 * cannot ask for a setting that is silently something else.
 	 */
-	context.ctrlMap[&controls::exynos_becore::LocalToneMappingCompression] =
-		ControlInfo(0.1f, 1.0f, static_cast<float>(compression_));
+	context.ctrlMap[&controls::exynos_becore::LocalToneMappingStrength] =
+		ControlInfo(0.0f, 1.0f, static_cast<float>(strength_));
 
 	return 0;
 }
@@ -567,9 +665,9 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
  * The application's switch and its one knob, per request.
  *
  * All this does is record the request; what "off" means is prepare()'s, and it
- * is not "stop sending" -- see there.  The compression takes effect on the
- * next frame this algorithm computes a grid for, and the temporal filter walks
- * the grid to it rather than jumping, so a slider moves the picture smoothly.
+ * is not "stop sending" -- see there.  The strength takes effect on the next
+ * frame this algorithm computes a grid for, and the temporal filter walks the
+ * grid to it rather than jumping, so a slider moves the picture smoothly.
  */
 void Ltm::queueRequest([[maybe_unused]] IPAContext &context,
 		       [[maybe_unused]] const uint32_t frame,
@@ -577,8 +675,8 @@ void Ltm::queueRequest([[maybe_unused]] IPAContext &context,
 		       const ControlList &controls)
 {
 	const auto &enable = controls.get(controls::exynos_becore::LocalToneMapping);
-	const auto &compression =
-		controls.get(controls::exynos_becore::LocalToneMappingCompression);
+	const auto &strength =
+		controls.get(controls::exynos_becore::LocalToneMappingStrength);
 
 	if (enable && *enable != enabled_) {
 		enabled_ = *enable;
@@ -586,14 +684,14 @@ void Ltm::queueRequest([[maybe_unused]] IPAContext &context,
 			<< "Local tone mapping " << (enabled_ ? "on" : "off");
 	}
 
-	if (compression) {
-		double value = std::clamp(static_cast<double>(*compression),
-					  0.1, 1.0);
+	if (strength) {
+		double value = std::clamp(static_cast<double>(*strength),
+					  0.0, 1.0);
 
-		if (value != compression_) {
-			compression_ = value;
+		if (value != strength_) {
+			strength_ = value;
 			LOG(ExynosBECoreLtm, Info)
-				<< "Local tone mapping compression " << compression_;
+				<< "Local tone mapping strength " << strength_;
 		}
 	}
 }
@@ -647,7 +745,7 @@ bool Ltm::reduce(const exynos_ispfe_stats_thumbnail &thumbnail)
 {
 	unsigned int columns = thumbnail.columns;
 	unsigned int rows = thumbnail.rows;
-	double scale = 1.0 / (4.0 * fullScale_);
+	double scale = 1.0 / (4.0 * LtmCurveModel::kFullScale);
 
 	if (!columns || !rows ||
 	    columns > EXYNOS_ISPFE_THUMBNAIL_COLUMNS ||
@@ -751,14 +849,46 @@ void Ltm::dump(const exynos_ispfe_stats_thumbnail &thumbnail,
 }
 
 /*
- * The frame's own brightness, which every cell is placed against.
+ * The grid that came out of it, beside the picture that went in.
+ *
+ * The pair is what makes this algorithm checkable off the phone: the offline
+ * reference recomputes a grid from the same thumbnail, and the two either
+ * agree to the last count or name the step that differs. Written under the
+ * same switch as the thumbnail, because either alone is half a record.
+ *
+ * Q20 as the driver takes it, slopes then biases, one `int32` each in the
+ * grid's own order -- so a difference is read in the units the block reads,
+ * not in a float that has been through a second conversion.
+ */
+void Ltm::dumpGrid(uint32_t sequence) const
+{
+	const char *prefix = getenv("EXYNOS_BECORE_LTM_THUMBNAIL");
+	char path[256];
+	FILE *out;
+
+	if (!prefix)
+		return;
+
+	snprintf(path, sizeof(path), "%s-%u.grid", prefix, sequence);
+	out = fopen(path, "wb");
+	if (!out) {
+		LOG(ExynosBECoreLtm, Warning) << "Cannot write " << path;
+		return;
+	}
+	fwrite(slope_.data(), sizeof(slope_[0]), slope_.size(), out);
+	fwrite(bias_.data(), sizeof(bias_[0]), bias_.size(), out);
+	fclose(out);
+	LOG(ExynosBECoreLtm, Info) << "Wrote " << path;
+}
+
+/*
+ * The frame's own brightness.
  *
  * The log-average, which is Reinhard's: the geometric mean of the frame's
  * luminance, and the scale-invariant answer to "how bright is this picture".
- * A cell whose own base is here is left exactly alone, so this is also what
- * the compression pivots about -- the frame keeps the brightness the exposure
- * chose for it and only its *spread* is changed. Nothing here brightens or
- * darkens a picture on average; that is the metering's job, not this block's.
+ * It is one of the model's nineteen features, and the one every other feature
+ * is a shape around -- the percentiles say how the frame's brightnesses are
+ * spread, and this says where they are spread about.
  */
 void Ltm::frameBase()
 {
@@ -788,12 +918,16 @@ void Ltm::frameBase()
  *
  * Over the bases rather than over the slopes and biases they generate, and
  * rather than over the picture. The base *is* the decision this algorithm
- * makes, one number a cell, so smoothing it is both the cheapest of the three
- * and the only one that cannot produce a (slope, bias) pair no base would have
- * asked for -- and it is in logarithms, so a blur of it is a blur of the
- * correction too, the two being related by a constant. Smoothing the reduced
+ * makes, one number a cell and level, so smoothing it is the cheapest of the
+ * three -- and a slope is affine in its base, so blurring the field of bases
+ * and blurring the field of slopes are the same operation, which is why this
+ * cannot produce a pair no base would have asked for. Smoothing the reduced
  * picture instead would blur the evidence and leave each cell deciding from its
  * own window as before.
+ *
+ * It is worth about `+0.011` of explained scene-dependent variance against the
+ * vendor's grids at exposure ratio one, so it is not only an anti-banding
+ * measure: the vendor's own field is smoother than one window per cell.
  *
  * Edges clamp. A cell at the border has no neighbour outside the frame and
  * borrowing the far side's would wrap the top of the picture into the bottom.
@@ -887,7 +1021,8 @@ void Ltm::cellBases(unsigned int column, unsigned int row,
 	lastRow = static_cast<int>((row + 1 + kWindowCells) * mapRows_ / kRows);
 
 	for (unsigned int level = 0; level < kLevels; level++) {
-		double sigma = std::max(splat_ * spacing_[level], 1e-3);
+		double sigma = std::max(LtmCurveModel::kSplat * spacing_[level],
+					1e-3);
 		double weighted = 0.0;
 		double total = 0.0;
 
@@ -913,45 +1048,90 @@ void Ltm::cellBases(unsigned int column, unsigned int row,
 }
 
 /*
- * What one level of one cell does, and it is a **gain**.
+ * This frame's twenty-four numbers: `A`, `B` and `C` at each of eight levels.
  *
- * `(k - 1) * (ln base - ln pivot)` is the correction a frame compressed by
- * @compression_ about its own pivot would apply to something sitting at that
- * base, and applying it as a multiplier is what keeps a picture from going
- * flat: within a region every ratio survives a gain, where a curve on each
- * pixel's own value compresses the detail along with the range.
+ * The whole of what the frame decides, and it is decided from a histogram --
+ * thirteen percentiles of the reduced picture's log-luma, its log-average and
+ * its spread, and the exposure ratio the metering asked for, standardised and
+ * run through the fitted regression in ltm_curve_model.h.  Nothing about
+ * *where* anything is enters here; the spatial half is entirely the bases,
+ * which is what makes this a curve model and the grid bilateral.
  *
- * There is no bias, and that is a claim rather than a simplification: with the
- * base already varying along the level axis, the curve the block needs is
- * carried by the gains changing between levels, and the hardware interpolates
- * between them. The vendor's own grids look like this -- their offsets run a
- * median of 1400 against gains of 10400, about 13% -- where a grid doing its
- * shaping with biases would put real work there.
- *
- * The limits are asymmetric on purpose: what a bright region darkens is usually
- * a large smooth surface where a difference between neighbours is plainly
- * visible, and what a dark one lifts is usually textured, where it is not.
+ * The features have to be the model's own, to the convention: the percentiles
+ * are interpolated the way it was fitted, the spread is the population
+ * standard deviation and not the sample one, and the order is the order the
+ * coefficient columns are in.  A feature computed a defensible other way is a
+ * different quantity with the same name, and the failure is a plausible wrong
+ * grid rather than an error.
  */
-double Ltm::correction(double base) const
+void Ltm::frameCoefficients()
 {
-	return std::clamp(strength_ * (compression_ - 1.0) * (base - logPivot_),
-			  -maxDarkening_, maxLift_);
+	std::array<double, LtmCurveModel::kColumns> feature;
+	std::vector<double> sorted(logLuma_);
+	double ratio = std::log(std::max(tetRatio_, 1.0));
+	double spread = 0.0;
+	unsigned int at = 0;
+
+	std::sort(sorted.begin(), sorted.end());
+
+	for (double sample : logLuma_)
+		spread += (sample - logPivot_) * (sample - logPivot_);
+	spread = std::sqrt(spread / logLuma_.size());
+
+	for (unsigned int i = 0; i < LtmCurveModel::kPercentileCount; i++)
+		feature[at++] = percentileOf(sorted, LtmCurveModel::kPercentiles[i]);
+
+	feature[at++] = logPivot_;
+	feature[at++] = spread;
+	feature[at++] = ratio;
+	feature[at++] = ratio * logPivot_;
+	feature[at++] = ratio * spread;
+	feature[at++] = ratio * ratio;
+	ASSERT(at == LtmCurveModel::kFeatures);
+
+	for (unsigned int i = 0; i < LtmCurveModel::kFeatures; i++)
+		feature[i] = (feature[i] - LtmCurveModel::kFeatureMean[i]) /
+			     LtmCurveModel::kFeatureStd[i];
+
+	/* The intercept, which is why there is one column more than features. */
+	feature[LtmCurveModel::kFeatures] = 1.0;
+
+	for (unsigned int d = 0; d < kLevels; d++) {
+		levelA_[d] = std::inner_product(feature.begin(), feature.end(),
+						LtmCurveModel::kA[d], 0.0);
+		levelB_[d] = std::inner_product(feature.begin(), feature.end(),
+						LtmCurveModel::kB[d], 0.0);
+		levelC_[d] = std::inner_product(feature.begin(), feature.end(),
+						LtmCurveModel::kC[d], 0.0);
+	}
 }
 
 /*
  * The cell's levels as the affine transform each carries.
  *
- * The slope is the gain and the bias is zero, so what the hardware does between
- * two levels is interpolate one gain into the next -- which is a tone curve,
- * built out of the bases rather than out of an assumed shape.
+ * `A(d)` is the frame's own curve at this level and `B(d)` is how much of the
+ * cell's departure from that level's knot reaches the output, so a region with
+ * nothing of that brightness in it -- whose base cellBases() honestly leaves at
+ * the knot -- gets the frame's curve exactly, and a region darker or brighter
+ * than the level it is being asked about departs from it in proportion.  The
+ * bias is the frame's, one number a level: negligible in the shadows and a
+ * quarter of the output at the top, which is what the vendor's own grids do
+ * and what a grid holding zero there cannot.
+ *
+ * @strength_ walks the pair back toward the identity rather than toward some
+ * other tone curve, which is what makes it an A/B knob: at zero this is unity
+ * gain and no bias, which is the block doing nothing.
  */
 void Ltm::curve(const std::array<double, kLevels> &bases,
 		std::array<double, kLevels> &slope,
 		std::array<double, kLevels> &bias) const
 {
 	for (unsigned int d = 0; d < kLevels; d++) {
-		slope[d] = std::exp(correction(bases[d]));
-		bias[d] = 0.0;
+		double gain = levelA_[d] +
+			      levelB_[d] * (bases[d] - logKnots_[d]);
+
+		slope[d] = 1.0 + strength_ * (gain - 1.0);
+		bias[d] = strength_ * levelC_[d];
 	}
 }
 
@@ -989,13 +1169,13 @@ void Ltm::accumulate(unsigned int cell,
 		double target;
 		double keep = haveGrid_ ? 1.0 - filter_ : 0.0;
 
-		target = std::clamp(slope[d], 0.0, 8.0) *
+		target = std::clamp(slope[d], kSlopeMin, kSlopeMax) *
 			 EXYNOS_BECORE_LTM_GRID_ONE;
 		slope_[index] = static_cast<int32_t>(
 			std::lround(keep * slope_[index] +
 				    (1.0 - keep) * target));
 
-		target = std::clamp(bias[d], -1.0, 1.0) *
+		target = std::clamp(bias[d], -kBiasLimit, kBiasLimit) *
 			 EXYNOS_BECORE_LTM_GRID_ONE;
 		bias_[index] = static_cast<int32_t>(
 			std::lround(keep * bias_[index] +
@@ -1065,6 +1245,7 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	 * that a decision made per cell puts across every flat surface.
 	 */
 	frameBase();
+	frameCoefficients();
 
 	base_.resize(static_cast<size_t>(kCellCount) * kLevels);
 
@@ -1091,16 +1272,21 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	}
 
 	haveGrid_ = true;
+	dumpGrid(stats->frame_sequence);
 
 	for (int32_t value : slope_)
 		gain += value;
 	gain /= slope_.size() * EXYNOS_BECORE_LTM_GRID_ONE;
 
 	LOG(ExynosBECoreLtm, Debug)
-		<< "Grid mean gain " << gain << " (the vendor's 27 average 0.81)"
+		<< "Grid mean gain " << gain
+		<< " (the vendor's own average 0.75 at exposure ratio one)"
 		<< ", pivot " << std::exp(logPivot_) << " of full scale, bases "
 		<< std::exp(*std::min_element(base_.begin(), base_.end())) << ".."
-		<< std::exp(*std::max_element(base_.begin(), base_.end()));
+		<< std::exp(*std::max_element(base_.begin(), base_.end()))
+		<< ", level gains " << levelA_[0] << " " << levelA_[1] << " "
+		<< levelA_[2] << " " << levelA_[3] << " " << levelA_[4] << " "
+		<< levelA_[5] << " " << levelA_[6] << " " << levelA_[7];
 }
 
 /*
