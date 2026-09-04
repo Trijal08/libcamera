@@ -37,3 +37,28 @@ controls:
         local contrast is recovered, not the brightness the exposure chose.
 
         Values outside 0.0 to 1.0 are clamped.
+
+  - BackEndParameters:
+      type: uint8_t
+      direction: out
+      size: [n]
+      description: |
+        The parameters the IPA composed for this frame's back end, verbatim.
+
+        A `v4l2_isp_params_buffer` of typed blocks, exactly as it would have
+        been queued to the back end's parameters node -- the colour matrix, the
+        tone curves, the chroma lattice, the tone mapper's grid and the four
+        tuning-tree blocks -- with its header, so it can be sent back as it
+        stands.
+
+        **Reported on a raw stream only**, and that is the whole reason it
+        exists. A raw capture has no back end, so every one of those decisions
+        is composed and then thrown away; reporting them is what lets a stored
+        frame be developed later through the hardware it was taken on, under
+        the parameters it would have had. On the processed path the same buffer
+        goes to the hardware, and reporting it too would be a second copy of a
+        thing that already arrived somewhere.
+
+        Its layout is a kernel uapi that is not a stable interface. Treat it as
+        opaque and carry it whole; do not parse it against a header this was
+        not built beside.
