@@ -126,6 +126,13 @@ private:
 	uint32_t frame_ = 0;
 	bool haveFrame_ = false;
 	/*
+	 * How many statistics buffers this session has been given. The first
+	 * few are logged with the flags the front end set, because that is the
+	 * only place from which a session's metering can be seen at all -- and
+	 * on the raw path it has never been read.
+	 */
+	bool statsSeen_ = false;
+	/*
 	 * Whether this stream has a back end at all.  A raw stream does not,
 	 * and its block writes go into @scratch_ instead -- see fillParams()
 	 * for why they are not simply skipped.
@@ -330,6 +337,7 @@ int IPAExynosBECore::start()
 	context_.frameContexts.clear();
 	haveFrame_ = false;
 	haveSent_ = false;
+	statsSeen_ = false;
 	sentPosition_.reset();
 
 	return 0;
@@ -552,6 +560,20 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 	 */
 	const exynos_ispfe_stats_buffer *stats =
 		reinterpret_cast<const exynos_ispfe_stats_buffer *>(data.data());
+
+	/*
+	 * What the front end measured, said once a session: the two paths do
+	 * not run the same program, and which grids a program actually fills
+	 * is visible nowhere else. The raw path fills all of them but the
+	 * thumbnail, which is the one thing about it worth knowing.
+	 */
+	if (!statsSeen_) {
+		LOG(IPAExynosBECore, Info)
+			<< "First statistics: version " << stats->version
+			<< ", measured " << utils::hex(stats->stats_type)
+			<< ", frame " << stats->frame_sequence;
+		statsSeen_ = true;
+	}
 
 	if (!haveFrame_)
 		return;
