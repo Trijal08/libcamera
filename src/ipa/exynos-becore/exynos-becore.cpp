@@ -528,7 +528,7 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 		algo->collectMetadata(context_, frameContext, metadata);
 	}
 
-	metadataReady.emit(request, metadata);
+	metadataReady.emit(request, metadata, false);
 
 	/* Nothing is sent from the scratch buffer, so it has no length. */
 	paramsComputed.emit(request, haveBackEnd ? backEnd.bytesused() : 0,
@@ -608,12 +608,13 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 	 * controls beside them.  fillParams() keeps the other half, which is
 	 * what this IPA decided to apply and is known before the frame exists.
 	 *
-	 * Both merge into the same request, and this one is always second --
-	 * a frame's statistics arrive before the processed buffer that
-	 * completes it, measured on every frame of a capture.  A frame whose
-	 * statistics never arrive keeps the first half and loses nothing else.
+	 * Both merge into the same request and this one is always second, which
+	 * is what the flag says: the handler holds a frame until it has been
+	 * sent, so that a request carries the exposure its own frame was taken
+	 * at.  A frame whose statistics never arrive keeps the first half, and
+	 * the handler releases it when the statistics have passed it.
 	 */
-	metadataReady.emit(request, metadata);
+	metadataReady.emit(request, metadata, true);
 
 	setControls();
 }
