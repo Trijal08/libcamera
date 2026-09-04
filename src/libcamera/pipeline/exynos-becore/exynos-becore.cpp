@@ -36,6 +36,7 @@
  */
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <memory>
@@ -185,7 +186,8 @@ public:
 		availableFrontParams_.push_back(buffer);
 	}
 	void releaseFrame(Request *request);
-	void metadataReady(unsigned int frame, const ControlList &metadata);
+	void metadataReady(unsigned int frame, const ControlList &metadata,
+			   bool complete);
 	void paramsComputed(unsigned int frame, unsigned int bytesused,
 			    unsigned int frontEndBytesused);
 	void statsBufferReady(FrameBuffer *buffer);
@@ -268,6 +270,12 @@ public:
 		FrameBuffer *params;
 		FrameBuffer *frontParams;
 		FrameBuffer *image;
+		/* Its picture is back from the driver. */
+		bool imageDone = false;
+		/* Its statistics went to the IPA and an answer is coming. */
+		bool statsIssued = false;
+		/* That answer arrived, so its metadata is complete. */
+		bool statsDone = false;
 	};
 	std::map<unsigned int, FrameInfo> frames_;
 	unsigned int frame_ = 0;
@@ -289,8 +297,11 @@ public:
 	 * it from there on.
 	 */
 	std::map<uint64_t, unsigned int> statsFrameByTimestamp_;
+	std::map<uint64_t, unsigned int> imageFrameByTimestamp_;
 	std::optional<int> statsFrameOffset_;
 	static constexpr unsigned int kStatsTimestampsTracked = 8;
+
+	void completeFrame(std::map<unsigned int, FrameInfo>::iterator it);
 
 private:
 	Size outputSize_;
@@ -656,13 +667,55 @@ void ExynosBECoreCameraData::releaseFrame(Request *request)
 }
 
 void ExynosBECoreCameraData::metadataReady(unsigned int frame,
-					   const ControlList &metadata)
+					   const ControlList &metadata,
+					   bool complete)
 {
 	auto it = frames_.find(frame);
 	if (it == frames_.end())
 		return;
 
 	it->second.request->_d()->metadata().merge(metadata);
+
+	if (!complete)
+		return;
+
+	it->second.statsDone = true;
+
+	if (it->second.imageDone)
+		completeFrame(it);
+}
+
+/*
+ * A frame is finished when both of its halves are in: the picture, and the
+ * metadata the IPA can only compose once the frame's own statistics exist --
+ * its exposure, its gain and its black level.
+ *
+ * Which half arrives first is a property of the path, not of a frame. A
+ * processed buffer is written by MCSC at the end of the whole back end and
+ * lands about sixteen milliseconds after the statistics; a raw buffer is the
+ * receiver's own write and lands within a few hundred microseconds of them,
+ * ahead of them every time. So both halves call this and only the second one
+ * finds the other already there.
+ */
+void ExynosBECoreCameraData::completeFrame(std::map<unsigned int, FrameInfo>::iterator it)
+{
+	PipelineHandler *pipe = Camera::Private::pipe();
+	Request *request = it->second.request;
+	FrameBuffer *image = it->second.image;
+
+	if (it->second.params || it->second.frontParams)
+		LOG(ExynosBECore, Warning)
+			<< "Frame " << it->first
+			<< " completed still holding its parameters";
+	if (it->second.params)
+		availableParams_.push_back(it->second.params);
+	if (it->second.frontParams)
+		availableFrontParams_.push_back(it->second.frontParams);
+
+	frames_.erase(it);
+
+	pipe->completeBuffer(request, image);
+	pipe->completeRequest(request);
 }
 
 /*
@@ -764,11 +817,48 @@ void ExynosBECoreCameraData::statsBufferReady(FrameBuffer *buffer)
 	while (statsFrameByTimestamp_.size() > kStatsTimestampsTracked)
 		statsFrameByTimestamp_.erase(statsFrameByTimestamp_.begin());
 
+	/*
+	 * And measured from this side too, for the path where this half is the
+	 * one that arrives second.
+	 */
+	if (!statsFrameOffset_) {
+		auto image = imageFrameByTimestamp_.find(buffer->metadata().timestamp);
+		if (image != imageFrameByTimestamp_.end()) {
+			statsFrameOffset_ = static_cast<int>(sequence) -
+					    static_cast<int>(image->second);
+			imageFrameByTimestamp_.erase(image);
+		}
+	}
+
 	if (statsFrameOffset_) {
 		int frame = static_cast<int>(sequence) - *statsFrameOffset_;
 
-		if (frame >= 0 && frames_.count(frame))
+		/*
+		 * An older frame that was never metered has nothing coming:
+		 * the front end publishes statistics in order, so once they
+		 * have passed a frame it will not be measured. Let it finish
+		 * with the metadata it has rather than holding it forever. One
+		 * whose statistics did go to the IPA is left alone -- its
+		 * answer is on its way and completing it now would drop it.
+		 */
+		for (auto it = frames_.begin();
+		     it != frames_.end() && static_cast<int>(it->first) < frame;) {
+			auto next = std::next(it);
+
+			if (it->second.imageDone && !it->second.statsIssued)
+				completeFrame(it);
+
+			it = next;
+		}
+
+		auto it = frames_.end();
+		if (frame >= 0)
+			it = frames_.find(frame);
+
+		if (it != frames_.end()) {
+			it->second.statsIssued = true;
 			ipa_->processStats(frame, buffer->cookie(), sensorControls);
+		}
 	}
 
 	stats_->queueBuffer(buffer);
@@ -835,13 +925,9 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 	request->_d()->metadata().set(controls::SensorTimestamp,
 				buffer->metadata().timestamp);
 
-	bool tracked = false;
-
 	for (auto it = frames_.begin(); it != frames_.end(); ++it) {
 		if (it->second.request != request)
 			continue;
-
-		tracked = true;
 
 		/*
 		 * How far this node's numbering runs ahead of the requests,
@@ -869,31 +955,46 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 				static_cast<int>(stats->second) -
 				static_cast<int>(it->first);
 			statsFrameByTimestamp_.erase(stats);
+		} else if (!statsFrameOffset_) {
+			/*
+			 * This half arrived first, so it is the one that has
+			 * to be remembered: on the raw path it always does,
+			 * and a distance measured only from here is never
+			 * measured at all there.
+			 */
+			imageFrameByTimestamp_[buffer->metadata().timestamp] =
+				it->first;
+			while (imageFrameByTimestamp_.size() > kStatsTimestampsTracked)
+				imageFrameByTimestamp_.erase(imageFrameByTimestamp_.begin());
 		}
 
-		/*
-		 * Nothing should still be held: paramsComputed() nulls both as
-		 * it hands them on, and it has run by now because it is what
-		 * queued this image buffer.  Returning them rather than
-		 * dropping them keeps that an assertion instead of a slow leak.
-		 */
-		if (it->second.params || it->second.frontParams)
-			LOG(ExynosBECore, Warning)
-				<< "Frame " << it->first
-				<< " completed still holding its parameters";
-		if (it->second.params)
-			availableParams_.push_back(it->second.params);
-		if (it->second.frontParams)
-			availableFrontParams_.push_back(it->second.frontParams);
+		it->second.imageDone = true;
 
-		frames_.erase(it);
-		break;
+		/*
+		 * Nothing should still be held at this point: paramsComputed()
+		 * nulls both as it hands them on, and it has run by now because
+		 * it is what queued this image buffer.  completeFrame() returns
+		 * them rather than dropping them, and says so, which keeps that
+		 * an assertion instead of a slow leak.
+		 *
+		 * The frame finishes here only if its metadata is already
+		 * complete.  Otherwise it is held and completeFrame() is called
+		 * from metadataReady() instead -- which is the ordinary case on
+		 * the raw path, where this buffer beats its own statistics by a
+		 * few hundred microseconds.  Before the distance between the
+		 * two nodes has been measured nothing can be attributed at all,
+		 * so a frame is never held on that account.
+		 */
+		if (statsFrameOffset_ && !it->second.statsDone)
+			return;
+
+		completeFrame(it);
+		return;
 	}
 
-	if (!tracked)
-		LOG(ExynosBECore, Warning)
-			<< "A buffer completed for a request this handler is"
-			   " not tracking";
+	LOG(ExynosBECore, Warning)
+		<< "A buffer completed for a request this handler is"
+		   " not tracking";
 
 	pipe->completeBuffer(request, buffer);
 	pipe->completeRequest(request);
@@ -1317,6 +1418,9 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 		}
 
 		data->delayedCtrls_->reset();
+		data->statsFrameByTimestamp_.clear();
+		data->imageFrameByTimestamp_.clear();
+		data->statsFrameOffset_.reset();
 		data->receiver_->setFrameStartEnabled(true);
 
 		ret = data->rawActive_ ? 0 : data->params_->streamOn();
@@ -1391,7 +1495,19 @@ void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 	 * of frames_, so this cancels exactly the ones nobody else will.
 	 */
 	while (!data->frames_.empty()) {
-		Request *request = data->frames_.begin()->second.request;
+		auto it = data->frames_.begin();
+
+		/*
+		 * A frame held for statistics that are no longer coming has its
+		 * picture, complete and back from the driver: only its metadata
+		 * stops here, so it is completed rather than cancelled.
+		 */
+		if (it->second.imageDone) {
+			data->completeFrame(it);
+			continue;
+		}
+
+		Request *request = it->second.request;
 
 		data->releaseFrame(request);
 

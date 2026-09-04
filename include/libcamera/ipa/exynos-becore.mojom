@@ -81,7 +81,16 @@ interface IPAExynosBECoreInterface {
 interface IPAExynosBECoreEventInterface {
 	paramsComputed(uint32 request, uint32 bytesused,
 		       uint32 frontEndBytesused);
-	metadataReady(uint32 request, libcamera.ControlList metadata);
+	/*
+	 * `complete` says this is the last metadata this frame will get, which
+	 * only the IPA knows: a frame's metadata arrives in two halves, what
+	 * the IPA decided for it and what the hardware measured of it, and the
+	 * second cannot be composed until its statistics exist. The handler
+	 * holds the frame until then, so that a request carries its own
+	 * exposure rather than nothing -- see imageBufferReady().
+	 */
+	metadataReady(uint32 request, libcamera.ControlList metadata,
+		      bool complete);
 	setSensorControls(libcamera.ControlList sensorControls,
 			  libcamera.ControlList lensControls);
 };
