@@ -1005,45 +1005,112 @@ void Ltm::smooth()
  *
  * The width is a multiple of the level's own spacing rather than a constant,
  * because the guide curve does not space the levels evenly -- in logarithms
- * they run 1.39 apart at the bottom and 0.31 at the top, so a single width
+ * they run 2.22 apart at the bottom and 0.61 at the top, so a single width
  * would smear the highlights and starve the shadows.
+ *
+ * **Every cell at once, by summed-area table**, because the windows overlap
+ * five to one and the obvious loop pays for that. Written per cell it is 768
+ * windows of 40 x 40 at eight levels -- 9.8 million exponentials a frame, 23 ms
+ * of a 34 ms budget, which took the viewfinder from 29.2 to 17.5 fps [HW
+ * 2026-09-04]. The weight of a sample at a level does not depend on which cell
+ * is asking, so it is computed once for the whole picture, twice accumulated
+ * into running sums, and every cell is then four lookups. That is 393,216
+ * exponentials instead, one per sample per level, and no inner loop at all.
+ *
+ * The sums are taken in double and the largest is about 49,152 terms, so the
+ * cancellation in a box query costs about 5e-12 of the total -- eleven orders
+ * below the Q20 step the grid is written at.
  */
-void Ltm::cellBases(unsigned int column, unsigned int row,
-		    std::array<double, kLevels> &bases) const
+void Ltm::computeBases()
 {
-	int first, last, firstRow, lastRow;
+	size_t stride = static_cast<size_t>(mapColumns_) + 1;
+	size_t table = stride * (static_cast<size_t>(mapRows_) + 1);
 
-	first = static_cast<int>(column * mapColumns_ / kColumns) -
-		static_cast<int>(kWindowCells * mapColumns_ / kColumns);
-	last = static_cast<int>((column + 1 + kWindowCells) * mapColumns_ / kColumns);
-	firstRow = static_cast<int>(row * mapRows_ / kRows) -
-		   static_cast<int>(kWindowCells * mapRows_ / kRows);
-	lastRow = static_cast<int>((row + 1 + kWindowCells) * mapRows_ / kRows);
+	weightSum_.assign(table, 0.0);
+	valueSum_.assign(table, 0.0);
+
+	/*
+	 * A cell's window, as the half-open interval the per-cell form looped
+	 * over: @kWindowCells of margin either side, in samples, clamped to the
+	 * picture.  Written out here so the two forms can be read against each
+	 * other, since only the summation changed.
+	 */
+	auto window = [](unsigned int index, unsigned int cells,
+			 unsigned int samples, unsigned int *low,
+			 unsigned int *high) {
+		int margin = static_cast<int>(kWindowCells * samples / cells);
+		int first = static_cast<int>(index * samples / cells) - margin;
+		int last = static_cast<int>((index + 1 + kWindowCells) *
+					    samples / cells);
+
+		*low = static_cast<unsigned int>(
+			std::clamp(first, 0, static_cast<int>(samples)));
+		*high = static_cast<unsigned int>(
+			std::clamp(last, 0, static_cast<int>(samples)));
+	};
 
 	for (unsigned int level = 0; level < kLevels; level++) {
 		double sigma = std::max(LtmCurveModel::kSplat * spacing_[level],
 					1e-3);
-		double weighted = 0.0;
-		double total = 0.0;
-
-		for (int y = std::max(firstRow, 0);
-		     y < std::min<int>(lastRow, mapRows_); y++)
-			for (int x = std::max(first, 0);
-			     x < std::min<int>(last, mapColumns_); x++) {
-				double sample = logLuma_[static_cast<size_t>(y) *
-							mapColumns_ + x];
-				double distance = (sample - logKnots_[level]) / sigma;
-				double weight = std::exp(-distance * distance);
-
-				weighted += weight * sample;
-				total += weight;
-			}
+		double inverse = 1.0 / sigma;
 
 		/*
-		 * Nothing of that brightness anywhere near: the level's own
-		 * value is the honest base, and gives the global curve there.
+		 * The running sums, inclusive of everything above and to the
+		 * left, with a zero row and column so a query needs no bounds
+		 * test.
 		 */
-		bases[level] = total > 1e-3 ? weighted / total : logKnots_[level];
+		for (unsigned int y = 0; y < mapRows_; y++) {
+			double weightRow = 0.0;
+			double valueRow = 0.0;
+			const double *line =
+				&logLuma_[static_cast<size_t>(y) * mapColumns_];
+			double *weightOut = &weightSum_[(y + 1) * stride + 1];
+			double *valueOut = &valueSum_[(y + 1) * stride + 1];
+			const double *weightAbove = &weightSum_[y * stride + 1];
+			const double *valueAbove = &valueSum_[y * stride + 1];
+
+			for (unsigned int x = 0; x < mapColumns_; x++) {
+				double sample = line[x];
+				double distance = (sample - logKnots_[level]) *
+						  inverse;
+				double weight = std::exp(-distance * distance);
+
+				weightRow += weight;
+				valueRow += weight * sample;
+				weightOut[x] = weightAbove[x] + weightRow;
+				valueOut[x] = valueAbove[x] + valueRow;
+			}
+		}
+
+		for (unsigned int row = 0; row < kRows; row++) {
+			unsigned int top, bottom;
+
+			window(row, kRows, mapRows_, &top, &bottom);
+
+			for (unsigned int column = 0; column < kColumns; column++) {
+				unsigned int left, right;
+				window(column, kColumns, mapColumns_, &left,
+				       &right);
+				auto box = [&](const std::vector<double> &sum) {
+					return sum[bottom * stride + right] -
+					       sum[top * stride + right] -
+					       sum[bottom * stride + left] +
+					       sum[top * stride + left];
+				};
+				double total = box(weightSum_);
+				size_t at = (static_cast<size_t>(row) * kColumns +
+					     column) * kLevels + level;
+
+				/*
+				 * Nothing of that brightness anywhere near: the
+				 * level's own value is the honest base, and
+				 * gives the global curve there.
+				 */
+				base_[at] = total > 1e-3
+					? box(valueSum_) / total
+					: logKnots_[level];
+			}
+		}
 	}
 }
 
@@ -1248,18 +1315,7 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	frameCoefficients();
 
 	base_.resize(static_cast<size_t>(kCellCount) * kLevels);
-
-	for (unsigned int row = 0; row < kRows; row++)
-		for (unsigned int column = 0; column < kColumns; column++) {
-			std::array<double, kLevels> bases;
-			size_t at = (static_cast<size_t>(row) * kColumns + column) *
-				    kLevels;
-
-			cellBases(column, row, bases);
-			for (unsigned int d = 0; d < kLevels; d++)
-				base_[at + d] = bases[d];
-		}
-
+	computeBases();
 	smooth();
 
 	for (unsigned int cell = 0; cell < kCellCount; cell++) {
