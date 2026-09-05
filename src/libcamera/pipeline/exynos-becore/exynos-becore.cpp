@@ -1113,12 +1113,19 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 	V4L2DeviceFormat format;
 	format.fourcc = dev->toV4L2PixelFormat(cfg.pixelFormat);
 	format.size = cfg.size;
+	format.colorSpace = cfg.colorSpace;
 
 	if (dev->tryFormat(&format))
 		return Invalid;
 
 	if (cfg.size != format.size) {
 		cfg.size = format.size;
+		status = Adjusted;
+	}
+
+	/* Publish what the node actually produces, including its quantization. */
+	if (cfg.colorSpace != format.colorSpace) {
+		cfg.colorSpace = format.colorSpace;
 		status = Adjusted;
 	}
 
@@ -1257,13 +1264,15 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 	V4L2DeviceFormat outputFormat;
 	outputFormat.fourcc = dev->toV4L2PixelFormat(cfg.pixelFormat);
 	outputFormat.size = cfg.size;
+	outputFormat.colorSpace = cfg.colorSpace;
 
 	ret = dev->setFormat(&outputFormat);
 	if (ret)
 		return ret;
 
 	if (outputFormat.size != cfg.size ||
-	    outputFormat.fourcc != dev->toV4L2PixelFormat(cfg.pixelFormat)) {
+	    outputFormat.fourcc != dev->toV4L2PixelFormat(cfg.pixelFormat) ||
+	    outputFormat.colorSpace != cfg.colorSpace) {
 		LOG(ExynosBECore, Error)
 			<< "The node took " << outputFormat
 			<< " where " << cfg.toString() << " was configured";
