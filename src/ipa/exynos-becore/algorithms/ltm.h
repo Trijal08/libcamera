@@ -9,7 +9,9 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "algorithm.h"
@@ -23,11 +25,27 @@ using GuideCurve = std::array<uint16_t, EXYNOS_BECORE_LTM_CURVE_POINTS>;
 
 namespace algorithms {
 
+/*
+ * The distilled tone mapper's runtime, wrapped.
+ *
+ * Defined in ltm.cpp, and defined there *whether or not* the library was
+ * built in: without it the class still exists and refuses to load, which is
+ * the same outcome as a missing weights file and takes the same path. That is
+ * the point of the wrapper -- this header, and every use of the model below,
+ * are identical in both builds, so there is no #ifdef anywhere near the
+ * decision about which model runs.
+ */
+class StudentModel;
+
 class Ltm : public Algorithm
 {
 public:
 	Ltm();
-	~Ltm() = default;
+	/*
+	 * Out of line because student_ points at a type this header only
+	 * declares; the destructor is where that would need the definition.
+	 */
+	~Ltm();
 
 	int init(IPAContext &context, const ValueNode &tuningData) override;
 	int configure(IPAContext &context,
@@ -77,6 +95,8 @@ private:
 	double guideInverse(const GuideCurve &curve, double coordinate) const;
 	static unsigned int guideDeviation(const GuideCurve &curve);
 	bool reduce(const exynos_ispfe_stats_thumbnail &thumbnail);
+	bool loadStudent();
+	bool runStudent(const exynos_ispfe_stats_thumbnail &thumbnail);
 	void fitFilter(unsigned int scaleWidth, unsigned int scaleHeight);
 	void dump(const exynos_ispfe_stats_thumbnail &thumbnail,
 		  uint32_t sequence) const;
@@ -94,6 +114,21 @@ private:
 	void accumulate(unsigned int cell,
 			const std::array<double, kLevels> &slope,
 			const std::array<double, kLevels> &bias);
+
+	/*
+	 * The distilled student, when it is built in and its weights were
+	 * found.  It is the default: it follows the vendor's own tone mapper
+	 * to within a few percent at every conditioning where the fitted model
+	 * below keeps about two thirds of the local contrast.  Null means the
+	 * fitted model runs instead, which is a weaker picture and not a
+	 * broken one, so nothing here fails on its account.
+	 */
+	std::unique_ptr<StudentModel> student_;
+	/* Its output, 16 x 24 x 32, held so a frame allocates nothing. */
+	std::vector<float> studentGrid_;
+	std::string modelPath_;
+	/* Set once, when a frame has fallen back, so the log says it once. */
+	bool studentFailed_ = false;
 
 	std::optional<ToneAdjust> toneAdjust_;
 	/*

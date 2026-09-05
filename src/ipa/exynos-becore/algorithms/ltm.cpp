@@ -136,6 +136,10 @@
 
 #include "ltm_curve_model.h"
 
+#ifdef HAVE_HDRNET
+#include <hdrnet/ltm_net.h>
+#endif
+
 namespace libcamera {
 
 namespace ipa::exynos_becore {
@@ -339,6 +343,13 @@ void scalerDirection(unsigned int source, unsigned int destination,
 	}
 }
 
+const char *readEnvString(const char *name, const char *fallback)
+{
+	const char *value = getenv(name);
+
+	return value ? value : fallback;
+}
+
 double readEnv(const char *name, double fallback)
 {
 	const char *value = getenv(name);
@@ -347,6 +358,73 @@ double readEnv(const char *name, double fallback)
 }
 
 } /* namespace */
+
+/*
+ * Everything the tone mapper needs of the student, and nothing of the library
+ * it may or may not have been built against.
+ *
+ * The shapes are asserted against the runtime's own rather than trusted: the
+ * grid is 32 x 24 cells of eight levels with a slope and a bias each, and the
+ * network's output is the same numbers in the same order, so if either side
+ * ever moves this stops compiling instead of transposing a picture.
+ */
+class StudentModel
+{
+public:
+	bool load(const std::string &path, std::string &error)
+	{
+#ifdef HAVE_HDRNET
+		network_ = ::ltm::Network::loadFile(path, error);
+		return network_ != nullptr;
+#else
+		(void)path;
+		error = "this build has no student runtime";
+		return false;
+#endif
+	}
+
+	void run([[maybe_unused]] const int16_t *image,
+		 [[maybe_unused]] const float *condition,
+		 [[maybe_unused]] float *grid) const
+	{
+#ifdef HAVE_HDRNET
+		network_->run(image, condition, grid);
+#endif
+	}
+
+	size_t weightBytes() const
+	{
+#ifdef HAVE_HDRNET
+		return network_->weightBytes();
+#else
+		return 0;
+#endif
+	}
+
+	const char *kernel() const
+	{
+#ifdef HAVE_HDRNET
+		return network_->kernel() == ::ltm::Kernel::Neon ? "NEON"
+								 : "portable";
+#else
+		return "none";
+#endif
+	}
+
+private:
+#ifdef HAVE_HDRNET
+	static_assert(::ltm::kThumbChannels == EXYNOS_ISPFE_THUMBNAIL_COMPONENTS &&
+			      ::ltm::kThumbHeight == EXYNOS_ISPFE_THUMBNAIL_ROWS &&
+			      ::ltm::kThumbWidth == EXYNOS_ISPFE_THUMBNAIL_COLUMNS,
+		      "the student reads a thumbnail of a different shape");
+	static_assert(::ltm::kGridValues ==
+			      EXYNOS_BECORE_LTM_GRID_POINTS * 2,
+		      "the student writes a grid of a different size");
+	std::unique_ptr<::ltm::Network> network_;
+#endif
+};
+
+Ltm::~Ltm() = default;
 
 Ltm::Ltm()
 {
@@ -616,7 +694,23 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 			       0.0, 1.0);
 	filter_ = std::clamp(readEnv("EXYNOS_BECORE_LTM_FILTER", filter_),
 			     0.0, 1.0);
+
+	/*
+	 * Which model computes the grid.  The default is the distilled
+	 * student, from the path the tuning file names or the one below when
+	 * it names none -- an older tuning file should not silently mean the
+	 * weaker model.  EXYNOS_BECORE_LTM_MODEL points it elsewhere and
+	 * EXYNOS_BECORE_LTM_PARAMETRIC pins the fitted one, which is how the
+	 * two are compared on the same scene without rebuilding.
+	 */
+	modelPath_ = tuningData["model"].get<std::string>(
+		"/lib/firmware/google/tegu/ltm-student-v2.ltmw");
+	modelPath_ = readEnvString("EXYNOS_BECORE_LTM_MODEL", modelPath_.c_str());
+	if (getenv("EXYNOS_BECORE_LTM_PARAMETRIC"))
+		modelPath_.clear();
+
 	if (gridEnabled_) {
+		loadStudent();
 		placeLevels();
 		slope_.assign(kCells, EXYNOS_BECORE_LTM_GRID_ONE);
 		bias_.assign(kCells, 0);
@@ -627,6 +721,7 @@ int Ltm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
 			<< ", splat " << LtmCurveModel::kSplat
 			<< ", strength " << strength_
 			<< ", filter " << filter_
+			<< (student_ ? ", distilled student" : ", fitted model")
 			<< ", TET ratio " << tetRatio_ << ", levels at "
 			<< knots_[0] << " " << knots_[1] << " " << knots_[2]
 			<< " " << knots_[3] << " " << knots_[4] << " "
@@ -771,6 +866,100 @@ bool Ltm::reduce(const exynos_ispfe_stats_thumbnail &thumbnail)
 				 column] =
 				std::log(std::clamp(luma, kLumaFloor, 1.0));
 		}
+
+	return true;
+}
+
+/*
+ * The distilled student, if there is one to load.
+ *
+ * The weights are a data file rather than something compiled in, so that
+ * retraining the student is a data change instead of a rebuild of the camera
+ * stack -- the same reason the tuning files are data.  The tuning file names
+ * the path and the environment can override it; setting it empty, or
+ * EXYNOS_BECORE_LTM_PARAMETRIC, pins the fitted model instead, which is how
+ * the two are compared on the same scene without rebuilding anything.
+ *
+ * **Nothing here fails on the model's account.** A missing or unreadable file
+ * leaves student_ null and the fitted model runs, which is a weaker tone map
+ * and not a broken camera; what would be unacceptable is doing that silently,
+ * so both outcomes are logged at Info with the path in them.
+ */
+bool Ltm::loadStudent()
+{
+	std::string error;
+
+	if (modelPath_.empty()) {
+		LOG(ExynosBECoreLtm, Info)
+			<< "Tone mapping model: the fitted parametric one, by request";
+		return false;
+	}
+
+	student_ = std::make_unique<StudentModel>();
+	if (!student_->load(modelPath_, error)) {
+		student_.reset();
+		LOG(ExynosBECoreLtm, Warning)
+			<< "Tone mapping model: " << modelPath_ << ": " << error
+			<< "; falling back to the fitted parametric one";
+		return false;
+	}
+
+	studentGrid_.assign(kCells * 2, 0.0f);
+	LOG(ExynosBECoreLtm, Info)
+		<< "Tone mapping model: the distilled student from " << modelPath_
+		<< ", " << student_->weightBytes() << " bytes of weights, "
+		<< student_->kernel() << " kernel";
+	return true;
+}
+
+/*
+ * One frame through the student, straight into the grid.
+ *
+ * Its input is the statistics buffer's thumbnail *as it stands*: signed 16-bit
+ * planar `[component][row][column]` at 3 x 192 x 256, which is exactly the
+ * shape and the units the network was distilled on, so there is no conversion
+ * here and there must not be one.  What it returns is the grid itself -- eight
+ * levels of (slope, bias) per cell -- rather than the twenty-four numbers the
+ * fitted model predicts, so the bases, the knots and the smoothing pass have
+ * no part in this path at all.
+ *
+ * The strength knob applies the same way to both, because it is the A/B
+ * control rather than a property of either model: it walks the whole grid back
+ * toward doing nothing.
+ */
+bool Ltm::runStudent(const exynos_ispfe_stats_thumbnail &thumbnail)
+{
+	const float condition[] = {
+		static_cast<float>(tetRatio_),
+		static_cast<float>(longRatio_),
+	};
+
+	/*
+	 * The network is a fixed size and the buffer is a fixed array, so a
+	 * frame the stage filled only part of would feed it whatever the rest
+	 * of the array held.  The driver has produced nothing else so far;
+	 * this is here so that if it ever does, the picture changes rather
+	 * than becoming quietly wrong.
+	 */
+	if (thumbnail.columns != EXYNOS_ISPFE_THUMBNAIL_COLUMNS ||
+	    thumbnail.rows != EXYNOS_ISPFE_THUMBNAIL_ROWS)
+		return false;
+
+	student_->run(&thumbnail.samples[0][0][0], condition, studentGrid_.data());
+
+	for (unsigned int cell = 0; cell < kCellCount; cell++) {
+		std::array<double, kLevels> slope;
+		std::array<double, kLevels> bias;
+
+		for (unsigned int d = 0; d < kLevels; d++) {
+			double gain = studentGrid_[(d * 2 + 0) * kCellCount + cell];
+			double offset = studentGrid_[(d * 2 + 1) * kCellCount + cell];
+
+			slope[d] = 1.0 + strength_ * (gain - 1.0);
+			bias[d] = strength_ * offset;
+		}
+		accumulate(cell, slope, bias);
+	}
 
 	return true;
 }
@@ -1323,12 +1512,12 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 		 * arrives here rather than at configure() because the driver
 		 * chooses both sides of it.  Until this has run once the stage
 		 * resamples with the driver's own equal-weight box, which is
-		 * soft rather than wrong.
+		 * soft rather than wrong.  Both models read the same
+		 * thumbnail, so this belongs in front of the choice between
+		 * them.
 		 */
 		fitFilter(stats->thumbnail.scale_width,
 			  stats->thumbnail.scale_height);
-		if (!reduce(stats->thumbnail))
-			return;
 	}
 
 	/*
@@ -1347,25 +1536,44 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	}
 
 	/*
-	 * Three passes, and the order is the design: the frame's own base, then
-	 * each cell's against it, then the field smoothed across cells. Only
-	 * the first two decide anything; what the third is for is the banding
-	 * that a decision made per cell puts across every flat surface.
+	 * The student first when there is one.  It writes the grid whole, so
+	 * everything below -- the bases, the knots, the smoothing pass -- is
+	 * the fitted model's alone and does not run.
 	 */
-	frameBase();
-	frameCoefficients();
+	bool viaStudent = student_ && runStudent(stats->thumbnail);
 
-	base_.resize(static_cast<size_t>(kCellCount) * kLevels);
-	computeBases();
-	smooth();
+	if (!viaStudent) {
+		if (student_ && !studentFailed_) {
+			studentFailed_ = true;
+			LOG(ExynosBECoreLtm, Warning)
+				<< "The student refused a frame; the fitted "
+				<< "model has this one and any like it";
+		}
+		if (!reduce(stats->thumbnail))
+			return;
 
-	for (unsigned int cell = 0; cell < kCellCount; cell++) {
-		std::array<double, kLevels> bases;
+		/*
+		 * Three passes, and the order is the design: the frame's own
+		 * base, then each cell's against it, then the field smoothed
+		 * across cells. Only the first two decide anything; what the
+		 * third is for is the banding that a decision made per cell
+		 * puts across every flat surface.
+		 */
+		frameBase();
+		frameCoefficients();
 
-		for (unsigned int d = 0; d < kLevels; d++)
-			bases[d] = base_[static_cast<size_t>(cell) * kLevels + d];
-		curve(bases, slope, bias);
-		accumulate(cell, slope, bias);
+		base_.resize(static_cast<size_t>(kCellCount) * kLevels);
+		computeBases();
+		smooth();
+
+		for (unsigned int cell = 0; cell < kCellCount; cell++) {
+			std::array<double, kLevels> bases;
+
+			for (unsigned int d = 0; d < kLevels; d++)
+				bases[d] = base_[static_cast<size_t>(cell) * kLevels + d];
+			curve(bases, slope, bias);
+			accumulate(cell, slope, bias);
+		}
 	}
 
 	haveGrid_ = true;
@@ -1374,6 +1582,21 @@ void Ltm::process([[maybe_unused]] IPAContext &context,
 	for (int32_t value : slope_)
 		gain += value;
 	gain /= slope_.size() * EXYNOS_BECORE_LTM_GRID_ONE;
+
+	/*
+	 * The second half of this names quantities only the fitted model
+	 * computes, so it is only printed when that is what ran: on the
+	 * student's path base_ is empty and min_element of an empty vector is
+	 * not a diagnostic, it is undefined behaviour.
+	 */
+	if (viaStudent) {
+		LOG(ExynosBECoreLtm, Debug)
+			<< "Grid mean gain " << gain
+			<< " (the vendor's own average 0.75 at ratio one, 2.4 "
+			<< "at a long ratio of six), long ratio " << longRatio_
+			<< ", from the distilled student";
+		return;
+	}
 
 	LOG(ExynosBECoreLtm, Debug)
 		<< "Grid mean gain " << gain
