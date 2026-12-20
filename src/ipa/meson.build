@@ -25,6 +25,7 @@ subdir('libipa')
 ipa_sign = files('ipa-sign.sh')
 
 supported_ipas = {
+    'exynos-becore': 'exynos-becore',
     'ipu3':       'ipu3',
     'mali-c55':   'mali-c55',
     'rcar-gen4':  'rppx1',
