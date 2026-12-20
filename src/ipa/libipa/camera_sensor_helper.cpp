@@ -722,6 +722,19 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("imx708", CameraSensorHelperImx708)
 
+class CameraSensorHelperImx858 : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperImx858()
+	{
+		/* 64 at 10 bits, as read off the sensor's dark frames. */
+		blackLevel_ = 4096;
+		/* gain = 1024 / (1024 - code), the SMIA analogue gain model */
+		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("imx858", CameraSensorHelperImx858)
+
 class CameraSensorHelperOv01a10 : public CameraSensorHelper
 {
 public:
@@ -818,6 +831,18 @@ public:
 	}
 };
 REGISTER_CAMERA_SENSOR_HELPER("ov5640", CameraSensorHelperOv5640)
+
+class CameraSensorHelperS5kgnk : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperS5kgnk()
+	{
+		blackLevel_ = 4096;
+		/* gain = code / 32 */
+		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("s5kgnk", CameraSensorHelperS5kgnk)
 
 class CameraSensorHelperOv5647 : public CameraSensorHelper
 {
