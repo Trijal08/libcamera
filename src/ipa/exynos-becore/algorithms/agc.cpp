@@ -99,7 +99,7 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 		return -EINVAL;
 	}
 
-	mode_ = tuningData["meteringMode"].get<int32_t>(controls::MeteringMatrix);
+	mode_ = tuningData["meteringMode"].get<int32_t>(controls::AeMeteringModeMatrix);
 	context.ctrlMap[&controls::AeMeteringMode] =
 		ControlInfo(controls::AeMeteringModeValues, mode_);
 	/*
@@ -115,15 +115,15 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 		ControlInfo(controls::AnalogueGainModeValues,
 			    controls::AnalogueGainModeAuto);
 
-	flickerMode_ = tuningData["flickerMode"].get<int32_t>(controls::FlickerOff);
+	flickerMode_ = tuningData["flickerMode"].get<int32_t>(controls::AeFlickerModeOff);
 	flickerPeriod_ = tuningData["flickerPeriod"].get<uint32_t>(kDefaultFlickerPeriod)
 		       * 1.0us;
-	if (flickerMode_ != controls::FlickerOff &&
-	    flickerMode_ != controls::FlickerManual) {
+	if (flickerMode_ != controls::AeFlickerModeOff &&
+	    flickerMode_ != controls::AeFlickerModeManual) {
 		LOG(ExynosBECoreAgc, Warning)
 			<< "Flicker mode " << flickerMode_
 			<< " is not one this IPA implements; starting off";
-		flickerMode_ = controls::FlickerOff;
+		flickerMode_ = controls::AeFlickerModeOff;
 	}
 
 	/*
@@ -136,7 +136,7 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 	 * quietly doing nothing would be worse than not advertising it.
 	 */
 	static const std::array<int32_t, 2> kFlickerModes = {
-		controls::FlickerOff, controls::FlickerManual,
+		controls::AeFlickerModeOff, controls::AeFlickerModeManual,
 	};
 	static const std::array<ControlValue, kFlickerModes.size()> kFlickerValues = {
 		ControlValue(kFlickerModes[0]), ControlValue(kFlickerModes[1]),
@@ -148,7 +148,15 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 			    static_cast<int32_t>(kMaxFlickerPeriod / 1.0us),
 			    static_cast<int32_t>(flickerPeriod_ / 1.0us));
 
-	context.ctrlMap.merge(controls());
+	std::vector<ControlValue> constraints;
+	for (const auto &[id, constraint] : constraintModes())
+		constraints.emplace_back(id);
+	context.ctrlMap[&controls::AeConstraintMode] = ControlInfo(constraints);
+
+	std::vector<ControlValue> exposures;
+	for (const auto &[id, helper] : exposureModeHelpers())
+		exposures.emplace_back(id);
+	context.ctrlMap[&controls::AeExposureMode] = ControlInfo(exposures);
 
 	return 0;
 }
@@ -186,8 +194,6 @@ int Agc::configure(IPAContext &context,
 		  config.sensor.maxExposure * config.sensor.lineDuration,
 		  context.camHelper->gain(config.sensor.minGainCode),
 		  context.camHelper->gain(config.sensor.maxGainCode), {});
-
-	resetFrameCount();
 
 	return 0;
 }
@@ -246,7 +252,7 @@ void Agc::buildWeights(unsigned int rows, unsigned int columns) const
 			double w;
 
 			switch (mode_) {
-			case controls::MeteringCentreWeighted:
+			case controls::AeMeteringModeCentreWeighted:
 				/*
 				 * Unity at the centre falling to a fifth at the
 				 * corners, smoothly. A cosine rather than a
@@ -257,7 +263,7 @@ void Agc::buildWeights(unsigned int rows, unsigned int columns) const
 				w = 0.2 + 0.8 * (1.0 + std::cos(std::min(r, 1.0) * M_PI)) / 2.0;
 				break;
 
-			case controls::MeteringSpot:
+			case controls::AeMeteringModeSpot:
 				/*
 				 * The middle sixth of the frame's diagonal, and
 				 * nothing outside it. A hard edge is what a spot
@@ -496,8 +502,8 @@ void Agc::queueRequest(IPAContext &context,
 
 	const auto &flicker = controls.get(controls::AeFlickerMode);
 	if (flicker) {
-		if (*flicker == controls::FlickerOff ||
-		    *flicker == controls::FlickerManual)
+		if (*flicker == controls::AeFlickerModeOff ||
+		    *flicker == controls::AeFlickerModeManual)
 			state.agc.flickerMode = *flicker;
 		else
 			LOG(ExynosBECoreAgc, Warning)
@@ -606,7 +612,7 @@ utils::Duration Agc::flickerFloor(IPAContext &context,
 {
 	const IPASessionConfiguration &config = context.configuration;
 
-	if (frameContext.agc.flickerMode != controls::FlickerManual ||
+	if (frameContext.agc.flickerMode != controls::AeFlickerModeManual ||
 	    !frameContext.agc.flickerPeriod)
 		return exposureTime;
 
@@ -851,10 +857,26 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		frameContext.sensor.exposure;
 	double analogueGain = context.camHelper->gain(frameContext.sensor.gainCode);
 
-	auto [newExposureTime, aGain, qGain, dGain] =
-		calculateNewEv(frameContext.agc.constraintMode,
-			       frameContext.agc.exposureMode, hist,
-			       exposureTime * analogueGain);
+	struct LuminanceTraits final : AgcMeanLuminance::Traits {
+		explicit LuminanceTraits(const Agc &agc) : agc_(agc) {}
+		double estimateLuminance(double gain) const override
+		{
+			return agc_.estimateLuminance(gain);
+		}
+		const Agc &agc_;
+	} traits(*this);
+
+	const AgcMeanLuminance::Result ev = calculateNewEv({
+		.traits = traits,
+		.yHist = hist,
+		.effectiveExposureValue = exposureTime * analogueGain,
+		.constraintModeIndex = static_cast<uint32_t>(frameContext.agc.constraintMode),
+		.exposureModeIndex = static_cast<uint32_t>(frameContext.agc.exposureMode),
+	});
+	utils::Duration newExposureTime = ev.exposureTime;
+	double aGain = ev.analogueGain;
+	double qGain = ev.quantizationGain;
+	double dGain = ev.digitalGain;
 
 	/*
 	 * After the split rather than inside it: the exposure mode decides how

@@ -709,7 +709,7 @@ public:
 		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
 	}
 };
-REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperImx712, "imx712")
+REGISTER_CAMERA_SENSOR_HELPER("imx712", CameraSensorHelperImx712)
 
 class CameraSensorHelperImx708 : public CameraSensorHelper
 {
@@ -957,7 +957,7 @@ public:
 		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
 	}
 };
-REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperS5kgn8, "s5kgn8")
+REGISTER_CAMERA_SENSOR_HELPER("s5kgn8", CameraSensorHelperS5kgn8)
 
 class CameraSensorHelperVd55g1 : public CameraSensorHelper
 {

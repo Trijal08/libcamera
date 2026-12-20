@@ -47,7 +47,7 @@ public:
 			     ControlList &metadata) override;
 
 private:
-	double estimateLuminance(const double gain) const override;
+	double estimateLuminance(const double gain) const;
 
 	bool meter(const exynos_ispfe_stats_ae &ae);
 	void buildWeights(unsigned int rows, unsigned int columns) const;
@@ -75,7 +75,7 @@ private:
 				     utils::Duration exposureTime,
 				     double &analogueGain) const;
 
-	int32_t mode_ = controls::MeteringMatrix;
+	int32_t mode_ = controls::AeMeteringModeMatrix;
 	double fullScale_ = 32727.0;
 	bool enabled_ = true;
 
@@ -95,7 +95,7 @@ private:
 	 * is a property of where the phone is rather than of the sensor -- so
 	 * the default is FlickerOff and an application that knows says so.
 	 */
-	int32_t flickerMode_ = controls::FlickerOff;
+	int32_t flickerMode_ = controls::AeFlickerModeOff;
 	utils::Duration flickerPeriod_;
 };
 
