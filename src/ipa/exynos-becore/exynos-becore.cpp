@@ -48,7 +48,7 @@
 
 #include <libcamera/base/file.h>
 #include <libcamera/base/log.h>
-#include <libcamera/base/span.h>
+#include <span>
 #include <libcamera/base/utils.h>
 
 #include <libcamera/control_ids.h>
@@ -115,7 +115,7 @@ protected:
 private:
 	void setControls();
 	void reportParams(ControlList &metadata,
-			  const Control<Span<const uint32_t>> &control,
+			  const Control<std::span<const uint32_t>> &control,
 			  const uint8_t *data, size_t bytes);
 	int describeSensor(const IPACameraSensorInfo &info,
 			   const ControlInfoMap &controls);
@@ -472,7 +472,7 @@ void IPAExynosBECore::queueRequest(uint32_t request, const ControlList &controls
  * to three bytes short.
  */
 void IPAExynosBECore::reportParams(ControlList &metadata,
-				   const Control<Span<const uint32_t>> &control,
+				   const Control<std::span<const uint32_t>> &control,
 				   const uint8_t *data, size_t bytes)
 {
 	constexpr size_t kMaxElements = 65535;
@@ -491,7 +491,7 @@ void IPAExynosBECore::reportParams(ControlList &metadata,
 	}
 
 	metadata.set(control,
-		     Span<const uint32_t>(reinterpret_cast<const uint32_t *>(data),
+		     std::span<const uint32_t>(reinterpret_cast<const uint32_t *>(data),
 					  bytes / sizeof(uint32_t)));
 }
 
@@ -552,7 +552,7 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 				EXYNOS_BECORE_PARAMS_MAX_SIZE);
 
 	BECoreParams backEnd(haveBackEnd ? it->second.planes()[0]
-					 : Span<uint8_t>(scratch_));
+					 : std::span<uint8_t>(scratch_));
 	ISPFEParams frontEnd(front->second.planes()[0]);
 	ExynosBECoreParams params{ &backEnd, &frontEnd };
 
@@ -616,7 +616,7 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 		return;
 	}
 
-	Span<uint8_t> data = it->second.planes()[0];
+	std::span<uint8_t> data = it->second.planes()[0];
 	if (data.size() < sizeof(exynos_ispfe_stats_buffer)) {
 		LOG(IPAExynosBECore, Error)
 			<< "Statistics buffer is " << data.size() << " bytes";

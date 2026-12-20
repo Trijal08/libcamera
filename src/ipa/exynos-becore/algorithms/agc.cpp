@@ -24,7 +24,7 @@
 #include <stdlib.h>
 
 #include <libcamera/base/log.h>
-#include <libcamera/base/span.h>
+#include <span>
 #include <libcamera/base/utils.h>
 
 #include <libcamera/control_ids.h>
@@ -142,7 +142,7 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 		ControlValue(kFlickerModes[0]), ControlValue(kFlickerModes[1]),
 	};
 	context.ctrlMap[&controls::AeFlickerMode] =
-		ControlInfo(Span<const ControlValue>(kFlickerValues), flickerMode_);
+		ControlInfo(std::span<const ControlValue>(kFlickerValues), flickerMode_);
 	context.ctrlMap[&controls::AeFlickerPeriod] =
 		ControlInfo(static_cast<int32_t>(kMinFlickerPeriod / 1.0us),
 			    static_cast<int32_t>(kMaxFlickerPeriod / 1.0us),
@@ -790,7 +790,7 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	if (blackLevel) {
 		int32_t level = *blackLevel;
 		metadata.set(controls::SensorBlackLevels,
-			     Span<const int32_t, 4>({ level, level, level, level }));
+			     std::span<const int32_t, 4>({ level, level, level, level }));
 	}
 
 	if (!enabled_)
@@ -823,7 +823,7 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	unsigned int bins = std::min<unsigned int>(1U << (h.bins_log2 & 0x1f),
 						   EXYNOS_ISPFE_HISTOGRAM_BINS);
 
-	Histogram hist(Span<const uint32_t>(h.bins[EXYNOS_ISPFE_HISTOGRAM_LUMA],
+	Histogram hist(std::span<const uint32_t>(h.bins[EXYNOS_ISPFE_HISTOGRAM_LUMA],
 					    bins));
 
 	/*

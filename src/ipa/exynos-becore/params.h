@@ -78,7 +78,7 @@ struct param_traits {
 class BECoreParams : public V4L2Params<details::param_traits>
 {
 public:
-	BECoreParams(Span<uint8_t> data)
+	BECoreParams(std::span<uint8_t> data)
 		: V4L2Params(data, V4L2_ISP_PARAMS_VERSION_V1)
 	{
 	}
@@ -148,7 +148,7 @@ struct ispfe_param_traits {
 class ISPFEParams : public V4L2Params<details::ispfe_param_traits>
 {
 public:
-	ISPFEParams(Span<uint8_t> data)
+	ISPFEParams(std::span<uint8_t> data)
 		: V4L2Params(data, V4L2_ISP_PARAMS_VERSION_V1)
 	{
 	}

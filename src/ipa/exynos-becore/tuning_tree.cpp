@@ -30,7 +30,7 @@ int32_t toNearest(double value)
 } /* namespace */
 
 int TuningTree::parse(const char *what, const ValueNode &data,
-		      Span<const char *const> known, size_t values)
+		      std::span<const char *const> known, size_t values)
 {
 	values_ = values;
 	axes_.clear();
@@ -207,7 +207,7 @@ TuningTree::Position TuningTree::locate(const Axis &axis, double value) const
  * values over the whole gain range, which its generator measures; for the
  * others the leaves are further apart and the same argument holds.
  */
-void TuningTree::interpolate(Span<const double> position, __s32 *out) const
+void TuningTree::interpolate(std::span<const double> position, __s32 *out) const
 {
 	if (nodes_.empty() || position.size() != axes_.size())
 		return;
