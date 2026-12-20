@@ -14,7 +14,7 @@
 #include <vector>
 
 #include <libcamera/base/log.h>
-#include <libcamera/base/span.h>
+#include <span>
 
 #include "libcamera/internal/yaml_parser.h"
 
@@ -67,9 +67,9 @@ public:
 	 * tuned for the wrong scene.
 	 */
 	int parse(const char *what, const ValueNode &data,
-		  Span<const char *const> known, size_t values);
+		  std::span<const char *const> known, size_t values);
 
-	void interpolate(Span<const double> position, __s32 *out) const;
+	void interpolate(std::span<const double> position, __s32 *out) const;
 
 	/* The axes this tree turned out to have, outermost first. */
 	const std::vector<std::string> &keys() const { return keys_; }

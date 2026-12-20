@@ -151,11 +151,11 @@ const char *locationName(const ControlList &props)
 		return nullptr;
 
 	switch (*location) {
-	case properties::CameraLocationFront:
+	case properties::LocationFront:
 		return "front";
-	case properties::CameraLocationBack:
+	case properties::LocationBack:
 		return "back";
-	case properties::CameraLocationExternal:
+	case properties::LocationExternal:
 		return "external";
 	default:
 		return nullptr;
@@ -340,7 +340,7 @@ public:
 	}
 
 	std::unique_ptr<CameraConfiguration>
-	generateConfiguration(Camera *camera, Span<const StreamRole> roles) override;
+	generateConfiguration(Camera *camera, std::span<const StreamRole> roles) override;
 	int configure(Camera *camera, CameraConfiguration *config) override;
 
 	int exportFrameBuffers(Camera *camera, Stream *stream,
@@ -1138,7 +1138,7 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 
 std::unique_ptr<CameraConfiguration>
 PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
-						   Span<const StreamRole> roles)
+						   std::span<const StreamRole> roles)
 {
 	ExynosBECoreCameraData *data = cameraData(camera);
 	std::unique_ptr<CameraConfiguration> config =
@@ -1614,7 +1614,7 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
 
 	std::vector<IPABuffer> ipaBuffers;
 	for (auto [i, buffer] : utils::enumerate(paramsBuffers_)) {
-		Span<const FrameBuffer::Plane> planes = buffer->planes();
+		std::span<const FrameBuffer::Plane> planes = buffer->planes();
 
 		buffer->setCookie(i);
 		ipaBuffers.emplace_back(buffer->cookie(),
@@ -1624,7 +1624,7 @@ int ExynosBECoreCameraData::allocateParamsBuffers(unsigned int count)
 	}
 
 	for (auto [i, buffer] : utils::enumerate(frontParamsBuffers_)) {
-		Span<const FrameBuffer::Plane> planes = buffer->planes();
+		std::span<const FrameBuffer::Plane> planes = buffer->planes();
 
 		buffer->setCookie(i + frontParamsCookieBase);
 		ipaBuffers.emplace_back(buffer->cookie(),
@@ -1646,7 +1646,7 @@ int ExynosBECoreCameraData::allocateStatsBuffers(unsigned int count)
 
 	std::vector<IPABuffer> ipaBuffers;
 	for (auto [i, buffer] : utils::enumerate(statsBuffers_)) {
-		Span<const FrameBuffer::Plane> planes = buffer->planes();
+		std::span<const FrameBuffer::Plane> planes = buffer->planes();
 
 		/* Distinct from the parameters buffers', which start at zero. */
 		buffer->setCookie(i + statsCookieBase);
@@ -1664,7 +1664,7 @@ void ExynosBECoreCameraData::freeStatsBuffers()
 {
 	std::vector<IPABuffer> ipaBuffers;
 	for (const std::unique_ptr<FrameBuffer> &buffer : statsBuffers_) {
-		Span<const FrameBuffer::Plane> planes = buffer->planes();
+		std::span<const FrameBuffer::Plane> planes = buffer->planes();
 
 		ipaBuffers.emplace_back(buffer->cookie(),
 					std::vector<FrameBuffer::Plane>{
@@ -1682,7 +1682,7 @@ void ExynosBECoreCameraData::freeParamsBuffers()
 	std::vector<IPABuffer> ipaBuffers;
 	for (const auto *pool : { &paramsBuffers_, &frontParamsBuffers_ }) {
 		for (const std::unique_ptr<FrameBuffer> &buffer : *pool) {
-			Span<const FrameBuffer::Plane> planes = buffer->planes();
+			std::span<const FrameBuffer::Plane> planes = buffer->planes();
 
 			ipaBuffers.emplace_back(buffer->cookie(),
 						std::vector<FrameBuffer::Plane>{
