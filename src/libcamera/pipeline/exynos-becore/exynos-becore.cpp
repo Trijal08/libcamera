@@ -99,6 +99,8 @@ static constexpr unsigned int kMaxQueuedRequests = 8;
 
 /* The processed path's default raster; see generateConfiguration(). */
 constexpr Size kDefaultOutputSize{ 4000, 3000 };
+/* The largest default for a viewfinder or a recording; see generateConfiguration(). */
+constexpr Size kViewfinderMaxSize{ 1920, 1440 };
 
 /* The entity names the driver registers, which are the handler's contract. */
 constexpr const char *kReceiverName = "exynos-ispfe csis";
@@ -1172,7 +1174,17 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
 	 * 4000x3000 is the driver's own power-on raster and the size every
 	 * captured vendor program and every comparison in this project uses.
 	 */
-	const Size size = raw ? data->rawSize() : kDefaultOutputSize;
+	Size size = raw ? data->rawSize() : kDefaultOutputSize;
+
+	/*
+	 * A viewfinder or a recording needs a screen-sized stream, not the
+	 * full raster: handing an application twelve megabytes a frame to scale
+	 * down itself runs the preview at a fraction of the sensor's rate, when
+	 * the back end's scaler does the same job for nothing. 4:3 like the
+	 * full raster, bounded like rkisp1's viewfinder default.
+	 */
+	if (roles[0] == StreamRole::Viewfinder || roles[0] == StreamRole::VideoRecording)
+		size = size.boundedTo(kViewfinderMaxSize);
 
 	/*
 	 * What the node says it takes, rather than the one size it happens to
