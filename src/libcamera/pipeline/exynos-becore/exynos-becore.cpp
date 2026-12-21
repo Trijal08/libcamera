@@ -36,6 +36,8 @@
  */
 
 #include <algorithm>
+#include <cmath>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -64,11 +66,13 @@
 #include <libcamera/stream.h>
 
 #include "libcamera/internal/camera.h"
+#include "libcamera/internal/camera_manager.h"
 #include "libcamera/internal/camera_lens.h"
 #include "libcamera/internal/camera_sensor.h"
 #include "libcamera/internal/delayed_controls.h"
 #include "libcamera/internal/device_enumerator.h"
 #include "libcamera/internal/framebuffer.h"
+#include "libcamera/internal/global_configuration.h"
 #include "libcamera/internal/media_device.h"
 #include "libcamera/internal/pipeline_handler.h"
 #include "libcamera/internal/request.h"
@@ -99,6 +103,9 @@ namespace {
  * resource sets this -- mali-c55, rkisp1 and simple all do.
  */
 static constexpr unsigned int kMaxQueuedRequests = 8;
+
+/* How far inside a narrower lens's view a crop must be to move to it: 1/32 */
+static constexpr int kLensMargin = 32;
 
 /* The processed path's default raster; see generateConfiguration(). */
 constexpr Size kDefaultOutputSize{ 4000, 3000 };
@@ -237,7 +244,10 @@ public:
 	{
 		return rawActive_ ? raw_.get() : output_.get();
 	}
-	Stream *activeStream() { return rawActive_ ? &rawStream_ : &stream_; }
+	Stream *activeStream()
+	{
+		return rawActive_ ? &owner_->rawStream_ : &owner_->stream_;
+	}
 
 	std::shared_ptr<MediaDevice> media_;
 	std::unique_ptr<CameraSensor> sensor_;
@@ -309,6 +319,61 @@ public:
 
 	void completeFrame(std::map<unsigned int, FrameInfo>::iterator it);
 
+	/*
+	 * A camera can be read through several sensors that look the same way,
+	 * as a phone's ultrawide, wide and telephoto do: ScalerCrop is then in
+	 * the widest one's pixel array, and each request is read through the
+	 * narrowest sensor whose view covers it. The widest owns the others
+	 * and is the camera; lenses_ lists all of them, widest first, and is
+	 * empty for a camera that is one sensor.
+	 */
+	std::vector<ExynosBECoreCameraData *> lenses_;
+	std::vector<std::unique_ptr<ExynosBECoreCameraData>> ownedLenses_;
+	ExynosBECoreCameraData *owner_ = this;
+	ExynosBECoreCameraData *active_ = this;
+
+	/*
+	 * Its focal length, where its line of sight meets its pixel array, and
+	 * how bright it records a scene against the widest at one exposure
+	 */
+	double focalLength_ = 0.0;
+	double centre_[2] = {};
+	double sensitivity_ = 1.0;
+
+	/* The flips it is read with, and where that puts its array in the owner's */
+	Transform transform_ = Transform::Identity;
+	Rectangle field_;
+	bool usable_ = true;
+
+	void placeLenses();
+	Rectangle alignCrop(const Rectangle &crop) const;
+	ExynosBECoreCameraData *lensFor(const Rectangle &crop) const;
+	Rectangle toSensor(const Rectangle &crop) const
+	{
+		return crop.transformedBetween(field_, Rectangle(sensor_->resolution()));
+	}
+	Rectangle toCamera(const Rectangle &crop) const
+	{
+		return crop.transformedBetween(Rectangle(sensor_->resolution()), field_);
+	}
+
+	/*
+	 * What the owner was last asked to show, the lens it is switching to,
+	 * and the requests held until it has
+	 */
+	Rectangle zoom_;
+	ExynosBECoreCameraData *switchTo_ = nullptr;
+	std::deque<Request *> waiting_;
+
+	/*
+	 * The scene as the owner last measured it -- the exposure it took, in
+	 * microseconds at unity gain, and its colour temperature -- and the
+	 * lens that measured it
+	 */
+	double sceneExposure_ = 0.0;
+	int32_t sceneTemperature_ = 0;
+	const ExynosBECoreCameraData *sceneLens_ = nullptr;
+
 private:
 	Size outputSize_;
 	Size rawSize_;
@@ -360,6 +425,8 @@ public:
 
 	bool match(DeviceEnumerator *enumerator) override;
 
+	void switchLens(ExynosBECoreCameraData *camera);
+
 private:
 	ExynosBECoreCameraData *cameraData(Camera *camera)
 	{
@@ -367,6 +434,14 @@ private:
 	}
 
 	bool otherCameraRunning(Camera *camera) const;
+
+	int configureLens(ExynosBECoreCameraData *lens,
+			  const StreamConfiguration &cfg);
+	int startLens(ExynosBECoreCameraData *lens);
+	void stopLens(ExynosBECoreCameraData *lens);
+	int queueFrame(ExynosBECoreCameraData *lens, Request *request);
+	void processWaiting(ExynosBECoreCameraData *camera);
+	void groupLenses(std::vector<std::unique_ptr<ExynosBECoreCameraData>> &cameras);
 
 	Camera *activeCamera_ = nullptr;
 };
@@ -380,6 +455,9 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 	sensor_ = CameraSensorFactoryBase::create(sensorEntity);
 	if (!sensor_)
 		return -ENODEV;
+
+	field_ = Rectangle(sensor_->resolution());
+	zoom_ = field_;
 
 	receiver_ = V4L2Subdevice::fromEntityName(media_.get(), kReceiverName);
 	if (!receiver_ || receiver_->open())
@@ -561,6 +639,110 @@ int ExynosBECoreCameraData::selectCamera()
 	return sinkLink_->setEnabled(true);
 }
 
+/*
+ * Place each lens's pixel array, as it is read, in the widest one's. What
+ * sets the scale is the ratio of focal lengths, and what sets the offset is
+ * where each lens's line of sight meets its array -- its centre_, measured
+ * with the lenses read the same way up as the widest is unflipped. They are
+ * all flipped alike from there, so each centre flips with the widest's. The
+ * baseline between the lenses is left out: the views agree at a distance and
+ * drift apart up close.
+ */
+void ExynosBECoreCameraData::placeLenses()
+{
+	auto centre = [this](const ExynosBECoreCameraData *lens) {
+		const Size size = lens->sensor_->resolution();
+		double x = lens->centre_[0];
+		double y = lens->centre_[1];
+
+		if (!!(transform_ & Transform::HFlip))
+			x = size.width - x;
+		if (!!(transform_ & Transform::VFlip))
+			y = size.height - y;
+
+		return std::pair{ x, y };
+	};
+
+	const auto [x, y] = centre(this);
+
+	for (ExynosBECoreCameraData *lens : lenses_) {
+		const double scale = focalLength_ / lens->focalLength_;
+		const auto [lx, ly] = centre(lens);
+		const Size size = lens->sensor_->resolution();
+
+		lens->field_ = Rectangle(std::lround(x - lx * scale),
+					 std::lround(y - ly * scale),
+					 std::lround(size.width * scale),
+					 std::lround(size.height * scale));
+	}
+}
+
+/*
+ * Move a crop towards the line of sight of each narrower lens as it shrinks
+ * towards that lens's view: none of the way at twice the view's width, and
+ * all of it by the width the lens takes over at. A lens's view is rarely
+ * centred in the widest's -- a telephoto's is a tilt away -- and a crop that
+ * stayed put would fit it only far past where its view is narrow enough, and
+ * then jump. Moved while it zooms, the view drifts instead; the crop applied
+ * is the one reported, so an application sees where it went.
+ */
+Rectangle ExynosBECoreCameraData::alignCrop(const Rectangle &crop) const
+{
+	Point from = field_.center();
+	double dx = 0.0, dy = 0.0;
+
+	for (const ExynosBECoreCameraData *lens : lenses_) {
+		if (lens == this || !lens->usable_)
+			continue;
+
+		const Rectangle &field = lens->field_;
+		const double start = 2.0 * field.width;
+		const double end = field.width * (1.0 - 2.0 / kLensMargin);
+		const double t = std::clamp((start - crop.width) / (start - end), 0.0, 1.0);
+		const Point to = field.center();
+
+		dx += t * (to.x - from.x);
+		dy += t * (to.y - from.y);
+		from = to;
+	}
+
+	return crop.translatedBy(Point(std::lround(dx), std::lround(dy)))
+		.enclosedIn(field_);
+}
+
+/*
+ * The narrowest lens that sees all of a crop. Moving to a narrower lens than
+ * the one in use takes a crop a margin inside its view, so a zoom held at a
+ * lens's edge does not switch back and forth.
+ */
+ExynosBECoreCameraData *ExynosBECoreCameraData::lensFor(const Rectangle &crop) const
+{
+	if (lenses_.empty() || rawActive_)
+		return active_;
+
+	for (auto it = lenses_.rbegin(); it != lenses_.rend(); ++it) {
+		ExynosBECoreCameraData *lens = *it;
+		Rectangle field = lens->field_;
+
+		if (!lens->usable_)
+			continue;
+
+		if (lens != active_) {
+			const int dx = field.width / kLensMargin;
+			const int dy = field.height / kLensMargin;
+
+			field = Rectangle(field.x + dx, field.y + dy,
+					  field.width - 2 * dx,
+					  field.height - 2 * dy);
+		}
+
+		if (crop.enclosedIn(field) == crop)
+			return lens;
+	}
+
+	return lenses_.front();
+}
+
 int ExynosBECoreCameraData::loadIPA()
 {
 	ipa_ = pipe()->createIPA<ipa::exynos_becore::IPAProxyExynosBECore>(1, 1);
@@ -669,6 +851,28 @@ void ExynosBECoreCameraData::updateControls()
 	for (const auto &control : ipaControls_)
 		controls[control.first] = control.second;
 
+	if (lenses_.empty()) {
+		controlInfo_ = ControlInfoMap(std::move(controls), controls::controls);
+		return;
+	}
+
+	/* What any of the lenses takes, as the widest takes it where they differ */
+	for (const ExynosBECoreCameraData *lens : lenses_)
+		for (const auto &control : lens->ipaControls_)
+			controls.try_emplace(control.first, control.second);
+
+	/* ScalerCrop spans the widest's view down to what the narrowest reaches */
+	Rectangle smallest = field_;
+	for (const ExynosBECoreCameraData *lens : lenses_) {
+		auto crop = lens->ipaControls_.find(&controls::ScalerCrop);
+		if (!lens->usable_ || crop == lens->ipaControls_.end())
+			continue;
+
+		smallest = lens->toCamera(crop->second.min().get<Rectangle>());
+	}
+
+	controls[&controls::ScalerCrop] = ControlInfo(smallest, field_, field_);
+
 	controlInfo_ = ControlInfoMap(std::move(controls), controls::controls);
 }
 
@@ -711,7 +915,27 @@ void ExynosBECoreCameraData::metadataReady(unsigned int frame,
 	if (it == frames_.end())
 		return;
 
-	it->second.request->_d()->metadata().merge(metadata);
+	ControlList &requestMetadata = it->second.request->_d()->metadata();
+	requestMetadata.merge(metadata);
+
+	/* They arrive apart: the exposure with the statistics, the rest before */
+	const auto exposure = metadata.get(controls::ExposureTime);
+	const auto gain = metadata.get(controls::AnalogueGain);
+	if (exposure && gain) {
+		owner_->sceneExposure_ = *exposure * *gain;
+		owner_->sceneLens_ = this;
+	}
+
+	const auto temperature = metadata.get(controls::ColourTemperature);
+	if (temperature) {
+		owner_->sceneTemperature_ = *temperature;
+		owner_->sceneLens_ = this;
+	}
+
+	/* A lens of several reports its crop in the camera's coordinates */
+	const auto crop = metadata.get(controls::ScalerCrop);
+	if (crop && owner_ != this)
+		requestMetadata.set(controls::ScalerCrop, toCamera(*crop));
 
 	if (!complete)
 		return;
@@ -753,6 +977,16 @@ void ExynosBECoreCameraData::completeFrame(std::map<unsigned int, FrameInfo>::it
 
 	pipe->completeBuffer(request, image);
 	pipe->completeRequest(request);
+
+	/*
+	 * The last frame of a lens being switched away from. The switch stops
+	 * the devices whose completions brought us here, so it runs once they
+	 * have returned.
+	 */
+	if (owner_->switchTo_ && frames_.empty())
+		static_cast<PipelineHandlerExynosBECore *>(pipe)->invokeMethod(
+			&PipelineHandlerExynosBECore::switchLens,
+			ConnectionTypeQueued, owner_);
 }
 
 /*
@@ -1247,15 +1481,10 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
 	return config;
 }
 
-int PipelineHandlerExynosBECore::configure(Camera *camera,
-					   CameraConfiguration *config)
+int PipelineHandlerExynosBECore::configureLens(ExynosBECoreCameraData *data,
+						const StreamConfiguration &cfg)
 {
-	ExynosBECoreCameraData *data = cameraData(camera);
-	StreamConfiguration &cfg = config->at(0);
 	int ret;
-
-	if (otherCameraRunning(camera))
-		return -EBUSY;
 
 	/*
 	 * The sensor has one mode and the front end has one program for it, so
@@ -1273,9 +1502,7 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 	sensorFormat.size = data->sensorSize();
 
 	/* The flips the configuration settled on, which also decide the mosaic */
-	const Transform transform =
-		static_cast<ExynosBECoreCameraConfiguration *>(config)->combinedTransform_;
-	ret = data->sensor_->setFormat(&sensorFormat, transform);
+	ret = data->sensor_->setFormat(&sensorFormat, data->transform_);
 	if (ret)
 		return ret;
 
@@ -1301,9 +1528,6 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 		LOG(ExynosBECore, Debug)
 			<< "The back end's sink pad last saw " << inputFormat;
 
-	data->rawActive_ =
-		static_cast<ExynosBECoreCameraConfiguration *>(config)->raw();
-
 	V4L2VideoDevice *dev = data->activeDevice();
 
 	V4L2DeviceFormat outputFormat;
@@ -1324,12 +1548,25 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 		return -EINVAL;
 	}
 
-	cfg.setStream(data->activeStream());
-
 	{
 		ipa::exynos_becore::IPAConfigInfo ipaConfig{};
 
 		ipaConfig.raw = data->rawActive_;
+
+		/*
+		 * The light carries over to the next stream, and from one lens
+		 * to another, as bright as each records it. The colour
+		 * temperature only from another: a lens picking up where it
+		 * left off has its own gains to start from.
+		 */
+		const ExynosBECoreCameraData *owner = data->owner_;
+		const ExynosBECoreCameraData *last = owner->sceneLens_;
+		if (last) {
+			ipaConfig.exposure = owner->sceneExposure_ *
+					     last->sensitivity_ / data->sensitivity_;
+			if (last != data)
+				ipaConfig.colourTemperature = owner->sceneTemperature_;
+		}
 
 		ret = data->sensor_->sensorInfo(&ipaConfig.sensorInfo);
 		if (ret)
@@ -1404,7 +1641,55 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 
 	LOG(ExynosBECore, Info)
 		<< "Configured the " << (data->rawActive_ ? "raw" : "processed")
-		<< " path at " << cfg.toString();
+		<< " path at " << cfg.toString() << " from " << data->sensor_->id();
+
+	return 0;
+}
+
+int PipelineHandlerExynosBECore::configure(Camera *camera,
+					   CameraConfiguration *config)
+{
+	ExynosBECoreCameraData *data = cameraData(camera);
+	auto *exynosConfig = static_cast<ExynosBECoreCameraConfiguration *>(config);
+	StreamConfiguration &cfg = config->at(0);
+
+	if (otherCameraRunning(camera))
+		return -EBUSY;
+
+	data->rawActive_ = exynosConfig->raw();
+	data->transform_ = exynosConfig->combinedTransform_;
+
+	/*
+	 * The other lenses are read the way up the widest settled on, so the
+	 * view does not turn as they take over. One that cannot be is not used.
+	 */
+	for (const auto &lens : data->ownedLenses_) {
+		Orientation orientation = config->orientation;
+
+		lens->rawActive_ = data->rawActive_;
+		lens->transform_ = lens->sensor_->computeTransform(&orientation);
+		lens->usable_ = orientation == config->orientation;
+		if (!lens->usable_)
+			LOG(ExynosBECore, Warning)
+				<< lens->sensor_->id() << " cannot be read "
+				<< config->orientation << "; it is left out";
+	}
+
+	if (!data->lenses_.empty())
+		data->placeLenses();
+
+	data->active_ = data->lensFor(data->zoom_);
+
+	int ret = configureLens(data->active_, cfg);
+	if (ret)
+		return ret;
+
+	if (!data->lenses_.empty()) {
+		data->properties_.set(properties::ScalerCropMaximum, data->field_);
+		data->updateControls();
+	}
+
+	cfg.setStream(data->activeStream());
 
 	return 0;
 }
@@ -1417,21 +1702,48 @@ int PipelineHandlerExynosBECore::exportFrameBuffers(Camera *camera,
 						    [[maybe_unused]] Stream *stream,
 						    std::vector<std::unique_ptr<FrameBuffer>> *buffers)
 {
-	ExynosBECoreCameraData *data = cameraData(camera);
+	ExynosBECoreCameraData *data = cameraData(camera)->active_;
 	unsigned int count = data->activeStream()->configuration().bufferCount;
 
 	return data->activeDevice()->exportBuffers(count, buffers);
 }
 
 int PipelineHandlerExynosBECore::start(Camera *camera,
-				       [[maybe_unused]] const ControlList *controls)
+				       const ControlList *controls)
 {
-	ExynosBECoreCameraData *data = cameraData(camera);
-	V4L2VideoDevice *dev = data->activeDevice();
-	unsigned int count = data->activeStream()->configuration().bufferCount;
+	ExynosBECoreCameraData *owner = cameraData(camera);
 
 	if (otherCameraRunning(camera))
 		return -EBUSY;
+
+	/* A crop to start at may call for another lens than configure() chose */
+	const auto crop = controls ? controls->get(controls::ScalerCrop) : std::nullopt;
+	if (crop && !owner->lenses_.empty()) {
+		owner->zoom_ = owner->alignCrop(*crop);
+
+		ExynosBECoreCameraData *lens = owner->lensFor(owner->zoom_);
+		if (lens != owner->active_) {
+			int ret = configureLens(lens, owner->activeStream()->configuration());
+			if (ret)
+				return ret;
+
+			owner->active_ = lens;
+		}
+	}
+
+	int ret = startLens(owner->active_);
+	if (ret)
+		return ret;
+
+	activeCamera_ = camera;
+
+	return 0;
+}
+
+int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
+{
+	V4L2VideoDevice *dev = data->activeDevice();
+	unsigned int count = data->activeStream()->configuration().bufferCount;
 
 	int ret = dev->importBuffers(count);
 	if (ret)
@@ -1525,17 +1837,29 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 		return ret;
 	}
 
-	activeCamera_ = camera;
-
 	return 0;
 }
 
 void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 {
-	ExynosBECoreCameraData *data = cameraData(camera);
-	V4L2VideoDevice *dev = data->activeDevice();
+	ExynosBECoreCameraData *owner = cameraData(camera);
 
 	activeCamera_ = nullptr;
+	owner->switchTo_ = nullptr;
+
+	stopLens(owner->active_);
+
+	/* Requests held for a switch never reached a device */
+	while (!owner->waiting_.empty()) {
+		cancelRequest(owner->waiting_.front());
+		owner->waiting_.pop_front();
+	}
+}
+
+void PipelineHandlerExynosBECore::stopLens(ExynosBECoreCameraData *data)
+{
+	V4L2VideoDevice *dev = data->activeDevice();
+
 	dev->streamOff();
 
 	data->stats_->streamOff();
@@ -1589,7 +1913,93 @@ void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 						    Request *request)
 {
-	ExynosBECoreCameraData *data = cameraData(camera);
+	ExynosBECoreCameraData *owner = cameraData(camera);
+
+	if (owner->lenses_.empty())
+		return queueFrame(owner, request);
+
+	owner->waiting_.push_back(request);
+	processWaiting(owner);
+
+	return 0;
+}
+
+/*
+ * Hand held requests on to the lens in use, in order, until one calls for
+ * another lens. That one waits, with all behind it, for the lens in use to
+ * finish what it has, and switchLens() to change over.
+ */
+void PipelineHandlerExynosBECore::processWaiting(ExynosBECoreCameraData *owner)
+{
+	while (!owner->waiting_.empty() && !owner->switchTo_) {
+		Request *request = owner->waiting_.front();
+		const auto crop = request->controls().get(controls::ScalerCrop);
+		const Rectangle zoom = crop ? owner->alignCrop(*crop) : owner->zoom_;
+
+		ExynosBECoreCameraData *lens = owner->lensFor(zoom);
+		if (lens != owner->active_) {
+			owner->switchTo_ = lens;
+			if (owner->active_->frames_.empty())
+				switchLens(owner);
+			return;
+		}
+
+		owner->waiting_.pop_front();
+		owner->zoom_ = zoom;
+
+		if (queueFrame(lens, request))
+			cancelRequest(request);
+	}
+}
+
+void PipelineHandlerExynosBECore::switchLens(ExynosBECoreCameraData *owner)
+{
+	ExynosBECoreCameraData *from = owner->active_;
+	ExynosBECoreCameraData *to = owner->switchTo_;
+
+	if (!to || !from->frames_.empty())
+		return;
+
+	const StreamConfiguration &cfg = owner->activeStream()->configuration();
+
+	LOG(ExynosBECore, Debug)
+		<< "Switching from " << from->sensor_->id()
+		<< " to " << to->sensor_->id();
+
+	stopLens(from);
+
+	int ret = configureLens(to, cfg);
+	if (!ret)
+		ret = startLens(to);
+	if (ret) {
+		LOG(ExynosBECore, Error)
+			<< "Cannot switch to " << to->sensor_->id() << ": " << ret;
+
+		/* Carry on with the lens that worked, and leave this one out */
+		to->usable_ = false;
+		to = from;
+		ret = configureLens(to, cfg);
+		if (!ret)
+			ret = startLens(to);
+	}
+
+	owner->switchTo_ = nullptr;
+	owner->active_ = to;
+
+	if (ret) {
+		while (!owner->waiting_.empty()) {
+			cancelRequest(owner->waiting_.front());
+			owner->waiting_.pop_front();
+		}
+		return;
+	}
+
+	processWaiting(owner);
+}
+
+int PipelineHandlerExynosBECore::queueFrame(ExynosBECoreCameraData *data,
+					    Request *request)
+{
 	FrameBuffer *buffer = request->findBuffer(data->activeStream());
 
 	if (!buffer) {
@@ -1636,7 +2046,14 @@ int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
 	 * What the application asked for on this request, before anything
 	 * composes the parameters that carry it.
 	 */
-	data->ipa_->queueRequest(frame, request->controls());
+	if (data->owner_->lenses_.empty()) {
+		data->ipa_->queueRequest(frame, request->controls());
+	} else {
+		/* Every request of a camera of several lenses says where its view is */
+		ControlList controls = request->controls();
+		controls.set(controls::ScalerCrop, data->toSensor(data->owner_->zoom_));
+		data->ipa_->queueRequest(frame, controls);
+	}
 
 	/*
 	 * Asynchronous: the buffers are queued from paramsComputed(), so that
@@ -1792,7 +2209,7 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
 	 * A sensor that cannot be set up is skipped rather than failing the
 	 * whole device -- one broken module should not cost the others.
 	 */
-	unsigned int registered = 0;
+	std::vector<std::unique_ptr<ExynosBECoreCameraData>> cameras;
 
 	for (MediaEntity *sensor : sensors) {
 		std::unique_ptr<ExynosBECoreCameraData> data =
@@ -1810,15 +2227,117 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
 			continue;
 		}
 
+		cameras.push_back(std::move(data));
+	}
+
+	groupLenses(cameras);
+
+	for (std::unique_ptr<ExynosBECoreCameraData> &data : cameras) {
 		std::set<Stream *> streams{ &data->stream_, &data->rawStream_ };
 		const std::string id = data->sensor_->id();
 		std::shared_ptr<Camera> camera =
 			Camera::create(std::move(data), id, streams);
 		registerCamera(std::move(camera));
-		registered++;
 	}
 
-	return registered > 0;
+	return !cameras.empty();
+}
+
+/*
+ * Make one camera of the sensors the configuration file lists together, in
+ * its configuration section, as
+ *
+ *   pipelines:
+ *     exynos-becore:
+ *       cameras:
+ *         - lenses:
+ *             - id: <camera id>
+ *               focal_length: <in pixels>
+ *               centre: [ <x>, <y> ]
+ *               sensitivity: <against the widest>	# optional, 1.0
+ *             - ...
+ *
+ * where a lens's centre is the pixel its line of sight -- the direction the
+ * lenses share -- falls on: its principal point, moved by however much the
+ * lens is tilted against the others. Both are measured on its pixel array as
+ * it is read the same way up as the widest lens is unflipped. A lens's
+ * sensitivity is how bright it records a scene at one exposure against the
+ * widest, which a lens taking over scales the exposure it starts at by. The
+ * widest lens becomes the camera, under its own id, and the others are no longer cameras
+ * of their own.
+ */
+void PipelineHandlerExynosBECore::groupLenses(
+	std::vector<std::unique_ptr<ExynosBECoreCameraData>> &cameras)
+{
+	const GlobalConfiguration &configuration =
+		cameraManager()->_d()->configuration();
+	const ValueNode &groups =
+		configuration.configuration()["pipelines"]["exynos-becore"]["cameras"];
+
+	for (const ValueNode &group : groups.asList()) {
+		std::vector<std::unique_ptr<ExynosBECoreCameraData>> lenses;
+		std::size_t position = cameras.size();
+		bool valid = true;
+
+		for (const ValueNode &entry : group["lenses"].asList()) {
+			const auto id = entry["id"].get<std::string>();
+			const auto focalLength = entry["focal_length"].get<double>();
+			const auto centre = entry["centre"].get<std::vector<double>>();
+
+			auto it = std::find_if(cameras.begin(), cameras.end(),
+					       [&](const auto &camera) {
+						       return camera->sensor_->id() == id;
+					       });
+
+			if (!id || it == cameras.end() || !focalLength ||
+			    *focalLength <= 0.0 || !centre || centre->size() != 2) {
+				LOG(ExynosBECore, Error)
+					<< "Lens " << id.value_or("without an id")
+					<< " is not a camera here, or not described"
+					   " by a focal_length and centre";
+				valid = false;
+				break;
+			}
+
+			(*it)->focalLength_ = *focalLength;
+			(*it)->centre_[0] = (*centre)[0];
+			(*it)->centre_[1] = (*centre)[1];
+			(*it)->sensitivity_ = entry["sensitivity"].get<double>(1.0);
+			position = std::min<std::size_t>(position, it - cameras.begin());
+			lenses.push_back(std::move(*it));
+			cameras.erase(it);
+		}
+
+		if (!valid || lenses.size() < 2) {
+			for (auto &lens : lenses)
+				cameras.insert(cameras.begin() + position++, std::move(lens));
+			continue;
+		}
+
+		std::sort(lenses.begin(), lenses.end(),
+			  [](const auto &a, const auto &b) {
+				  return a->focalLength_ < b->focalLength_;
+			  });
+
+		std::unique_ptr<ExynosBECoreCameraData> owner = std::move(lenses.front());
+		owner->lenses_.push_back(owner.get());
+
+		for (auto it = std::next(lenses.begin()); it != lenses.end(); ++it) {
+			(*it)->owner_ = owner.get();
+			owner->lenses_.push_back(it->get());
+			owner->ownedLenses_.push_back(std::move(*it));
+		}
+
+		owner->placeLenses();
+		owner->updateControls();
+
+		LOG(ExynosBECore, Info)
+			<< owner->sensor_->id() << " reads through "
+			<< owner->lenses_.size() << " lenses";
+
+		/* Where the first of its lenses was, so cameras keep their order */
+		cameras.insert(cameras.begin() + position, std::move(owner));
+	}
 }
 
 REGISTER_PIPELINE_HANDLER(PipelineHandlerExynosBECore, "exynos-becore")
