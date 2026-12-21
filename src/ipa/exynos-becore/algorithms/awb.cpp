@@ -74,6 +74,7 @@ uint32_t toQ12(double gain)
 int Awb::init(IPAContext &context, const ValueNode &tuningData)
 {
 	damping_ = tuningData["damping"].get<double>(damping_);
+	startTemperature_ = tuningData["startTemperature"].get<double>(startTemperature_);
 	deltaLimit_ = tuningData["deltaLimit"].get<double>(deltaLimit_);
 	priorWeight_ = tuningData["priorWeight"].get<double>(priorWeight_);
 	minUsableFraction_ =
@@ -232,19 +233,17 @@ int Awb::configure(IPAContext &context,
 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
 {
 	/*
-	 * Seeded at unity rather than at the driver's own default. Seeding at
-	 * the default would need the default, and nothing reports it -- and it
-	 * would make the loop's first correction relative to a number this IPA
-	 * did not choose. Starting at unity costs a green first second and
-	 * makes every gain afterwards this IPA's own.
+	 * A stream starts where this camera's last one ended, which is where
+	 * the light most likely still is, or else at the calibrated gains of
+	 * a common illuminant. Unity is no starting point: the sensor sees more
+	 * green than either of the other colours, so unity gains are a green
+	 * picture until the loop has caught up.
 	 */
-	WhiteBalanceGains unity = {
-		EXYNOS_ISPFE_WB_GAIN_ONE, EXYNOS_ISPFE_WB_GAIN_ONE,
-		EXYNOS_ISPFE_WB_GAIN_ONE, EXYNOS_ISPFE_WB_GAIN_ONE,
-	};
+	const WhiteBalanceGains start = lastGains_.value_or(gainsFor(startTemperature_));
 
-	context.activeState.awb.automatic.gains = unity;
-	context.activeState.awb.automatic.colourTemperature = temperatureOf(unity);
+	context.activeState.awb.automatic.gains = start;
+	context.activeState.awb.automatic.colourTemperature = temperatureOf(start);
+	settled_ = lastGains_.has_value();
 
 	/*
 	 * The manual half is seeded too, and not only for tidiness: a request
@@ -685,9 +684,11 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	 * frame and a picture whose colour twitches is worse than one that lags.
 	 */
 	WhiteBalanceGains &gains = context.activeState.awb.automatic.gains;
-	auto toward = [this](uint32_t gain, uint32_t target) {
-		return clampQ12(gain + (double(target) - gain) * damping_);
+	const double damping = settled_ ? damping_ : 1.0;
+	auto toward = [damping](uint32_t gain, uint32_t target) {
+		return clampQ12(gain + (double(target) - gain) * damping);
 	};
+	settled_ = true;
 
 	gains[EXYNOS_ISPFE_WB_RED] =
 		toward(gains[EXYNOS_ISPFE_WB_RED], wanted[EXYNOS_ISPFE_WB_RED]);
@@ -702,6 +703,7 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	 * can see, and the colour matrix and the colour LUT key on this.
 	 */
 	context.activeState.awb.automatic.colourTemperature = temperatureOf(gains);
+	lastGains_ = gains;
 
 	/*
 	 * The frame average is still reported, because it is what grey world
