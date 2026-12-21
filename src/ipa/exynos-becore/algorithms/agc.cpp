@@ -161,8 +161,7 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 	return 0;
 }
 
-int Agc::configure(IPAContext &context,
-		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+int Agc::configure(IPAContext &context, const IPAConfigInfo &configInfo)
 {
 	const IPASessionConfiguration &config = context.configuration;
 	IPAActiveState &state = context.activeState;
@@ -174,6 +173,24 @@ int Agc::configure(IPAContext &context,
 	 */
 	state.agc.exposure = config.sensor.defExposure;
 	state.agc.gainCode = config.sensor.defGainCode;
+
+	/*
+	 * Better than any default is what the scene took a frame ago, which the
+	 * pipeline hands over when it knows: exposure time first and gain for
+	 * the rest, as the loop would split it with nothing else to go on.
+	 */
+	if (configInfo.exposure > 0.0f) {
+		const utils::Duration line = config.sensor.lineDuration;
+		const utils::Duration exposure = configInfo.exposure * 1.0us;
+		const int32_t lines = std::clamp<int32_t>(std::lround(exposure / line),
+							  config.sensor.minExposure,
+							  config.sensor.maxExposure);
+
+		state.agc.exposure = lines;
+		state.agc.gainCode = std::clamp<int32_t>(
+			context.camHelper->gainCode(exposure / (line * lines)),
+			config.sensor.minGainCode, config.sensor.maxGainCode);
+	}
 	state.agc.luma = 0.0;
 	state.agc.longRatio = 1.0;
 	longRatio_ = 1.0;

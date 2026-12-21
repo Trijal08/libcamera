@@ -229,8 +229,7 @@ int Awb::readPriors(const ValueNode &tuningData)
 	return 0;
 }
 
-int Awb::configure(IPAContext &context,
-		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+int Awb::configure(IPAContext &context, const IPAConfigInfo &configInfo)
 {
 	/*
 	 * A stream starts where this camera's last one ended, which is where
@@ -239,11 +238,21 @@ int Awb::configure(IPAContext &context,
 	 * green than either of the other colours, so unity gains are a green
 	 * picture until the loop has caught up.
 	 */
-	const WhiteBalanceGains start = lastGains_.value_or(gainsFor(startTemperature_));
+	WhiteBalanceGains start = lastGains_.value_or(gainsFor(startTemperature_));
+	settled_ = lastGains_.has_value();
+
+	/*
+	 * Another sensor of the same camera was looking at this light a frame
+	 * ago. Its colour temperature carries over where its gains cannot:
+	 * the gains that temperature takes are this sensor's own.
+	 */
+	if (configInfo.colourTemperature) {
+		start = gainsFor(configInfo.colourTemperature);
+		settled_ = true;
+	}
 
 	context.activeState.awb.automatic.gains = start;
 	context.activeState.awb.automatic.colourTemperature = temperatureOf(start);
-	settled_ = lastGains_.has_value();
 
 	/*
 	 * The manual half is seeded too, and not only for tidiness: a request
