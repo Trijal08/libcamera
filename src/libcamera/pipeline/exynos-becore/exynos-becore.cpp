@@ -26,10 +26,10 @@
  * here with a reason rather than at STREAMON with an errno.
  *
  * There is a Camera per sensor, and they are alternatives for the same reason
- * and refused the same way: one receiver, one owner, one program. The second
- * camera is refused at acquire() rather than at its first stream, because by
- * then the first camera's capture has already had its sensor link taken away
- * -- see acquireDevice().
+ * and refused the same way: one receiver, one owner, one program. A second
+ * camera is refused at configure() and start() while the first runs, because
+ * configuring it would take the first capture's sensor link away -- see
+ * otherCameraRunning().
  *
  * Named after the ISP rather than the receiver, which is what mali-c55 does
  * with its own RZ/G2L CRU.
@@ -351,8 +351,6 @@ public:
 	int start(Camera *camera, const ControlList *controls) override;
 	void stopDevice(Camera *camera) override;
 
-	bool acquireDevice(Camera *camera) override;
-
 	int queueRequestDevice(Camera *camera, Request *request) override;
 
 	bool match(DeviceEnumerator *enumerator) override;
@@ -362,6 +360,10 @@ private:
 	{
 		return static_cast<ExynosBECoreCameraData *>(camera->_d());
 	}
+
+	bool otherCameraRunning(Camera *camera) const;
+
+	Camera *activeCamera_ = nullptr;
 };
 
 /* -----------------------------------------------------------------------------
@@ -1007,35 +1009,27 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
  */
 
 /*
- * One camera at a time, for the same reason as one role at a time: the two
- * Cameras are two sensors in front of one receiver, and the receiver has one
- * front end, one owner and one captured PDMA program per session. Whichever
- * streams first keeps it and the other is refused with -EBUSY.
+ * One camera at a time, for the same reason as one role at a time: the
+ * cameras are sensors in front of one receiver, and the receiver has one front
+ * end, one owner and one captured PDMA program per session.
  *
- * Refusing the *acquire* rather than the second stream is what makes that a
- * clean answer instead of a race. configure() selects this camera by enabling
- * its sink link and dropping the others, and a link change under a running
- * capture is not reliably refused: the driver's ownership check and the media
- * pipeline that backs it are both taken from vb2's start_streaming, which a
- * non-zero min_queued_buffers defers from VIDIOC_STREAMON to the first queued
- * buffer -- and this handler queues that buffer only once the IPA has answered.
- * A second camera configuring inside that window switches the link, and the
- * capture that is already running changes camera without being told.
- *
- * useCount() is the number of cameras this process holds and has not been
- * incremented for this one yet, so any non-zero value is a different camera.
- * Another *process* never reaches here: PipelineHandler::acquire() takes the
- * media device's lock first.
+ * Any number of them may be *acquired*, as with rkisp1's sensors sharing one
+ * ISP: an application switching cameras acquires the next before it releases
+ * the last, and refusing that acquire breaks every switch. What is refused is
+ * configuring or starting one while another runs. configure() selects a camera
+ * by enabling its sink link and dropping the others, and doing that under a
+ * running capture would change the camera the capture is reading without it
+ * being told -- so the running camera is tracked from start() to stop(), and
+ * every other camera is told -EBUSY until then.
  */
-bool PipelineHandlerExynosBECore::acquireDevice(Camera *camera)
+bool PipelineHandlerExynosBECore::otherCameraRunning(Camera *camera) const
 {
-	if (useCount() > 0) {
-		LOG(ExynosBECore, Error)
-			<< "Cannot acquire " << camera->id()
-			<< ": the receiver runs one camera at a time";
+	if (!activeCamera_ || activeCamera_ == camera)
 		return false;
-	}
 
+	LOG(ExynosBECore, Error)
+		<< "Cannot use " << camera->id() << " while "
+		<< activeCamera_->id() << " is running: the receiver runs one camera at a time";
 	return true;
 }
 
@@ -1227,6 +1221,9 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 	StreamConfiguration &cfg = config->at(0);
 	int ret;
 
+	if (otherCameraRunning(camera))
+		return -EBUSY;
+
 	/*
 	 * The sensor has one mode and the front end has one program for it, so
 	 * this states the chain rather than choosing it. Each hop is still set
@@ -1393,6 +1390,9 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 	V4L2VideoDevice *dev = data->activeDevice();
 	unsigned int count = data->activeStream()->configuration().bufferCount;
 
+	if (otherCameraRunning(camera))
+		return -EBUSY;
+
 	int ret = dev->importBuffers(count);
 	if (ret)
 		return ret;
@@ -1485,6 +1485,8 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 		return ret;
 	}
 
+	activeCamera_ = camera;
+
 	return 0;
 }
 
@@ -1493,6 +1495,7 @@ void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 	ExynosBECoreCameraData *data = cameraData(camera);
 	V4L2VideoDevice *dev = data->activeDevice();
 
+	activeCamera_ = nullptr;
 	dev->streamOff();
 
 	data->stats_->streamOff();
@@ -1742,7 +1745,7 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
 	/*
 	 * A Camera per sensor. They share one receiver and one back end, so
 	 * they are alternatives rather than siblings: configure() enables this
-	 * camera's sink link and drops the others, and acquireDevice() refuses
+	 * camera's sink link and drops the others, and otherCameraRunning() refuses
 	 * the second camera so that no configure() ever runs under another
 	 * camera's capture.
 	 *
