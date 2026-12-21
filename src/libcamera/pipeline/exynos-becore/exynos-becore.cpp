@@ -329,6 +329,8 @@ public:
 	 */
 	std::vector<ExynosBECoreCameraData *> lenses_;
 	std::vector<std::unique_ptr<ExynosBECoreCameraData>> ownedLenses_;
+	/* The lens whose view is the camera's default, its "1x": the widest unless named */
+	ExynosBECoreCameraData *primary_ = this;
 	ExynosBECoreCameraData *owner_ = this;
 	ExynosBECoreCameraData *active_ = this;
 
@@ -892,7 +894,7 @@ void ExynosBECoreCameraData::updateControls()
 		smallest = lens->toCamera(crop->second.min().get<Rectangle>());
 	}
 
-	controls[&controls::ScalerCrop] = ControlInfo(smallest, field_, field_);
+	controls[&controls::ScalerCrop] = ControlInfo(smallest, field_, primary_->field_);
 
 	controlInfo_ = ControlInfoMap(std::move(controls), controls::controls);
 }
@@ -2290,6 +2292,7 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
  *               focal_length: <in pixels>
  *               centre: [ <x>, <y> ]
  *               sensitivity: <against the widest>	# optional, 1.0
+ *               primary: true			# optional, one lens
  *             - ...
  *
  * where a lens's centre is the pixel its line of sight -- the direction the
@@ -2298,7 +2301,9 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
  * it is read the same way up as the widest lens is unflipped. A lens's
  * sensitivity is how bright it records a scene at one exposure against the
  * widest, which a lens taking over scales the exposure it starts at by. The
- * widest lens becomes the camera, under its own id, and the others are no longer cameras
+ * primary lens's view is ScalerCrop's default, which is what an application
+ * calls no zoom; the widest's is, if none is named. The widest lens becomes
+ * the camera, under its own id, and the others are no longer cameras
  * of their own.
  */
 void PipelineHandlerExynosBECore::groupLenses(
@@ -2311,6 +2316,7 @@ void PipelineHandlerExynosBECore::groupLenses(
 
 	for (const ValueNode &group : groups.asList()) {
 		std::vector<std::unique_ptr<ExynosBECoreCameraData>> lenses;
+		const ExynosBECoreCameraData *primary = nullptr;
 		std::size_t position = cameras.size();
 		bool valid = true;
 
@@ -2338,6 +2344,8 @@ void PipelineHandlerExynosBECore::groupLenses(
 			(*it)->centre_[0] = (*centre)[0];
 			(*it)->centre_[1] = (*centre)[1];
 			(*it)->sensitivity_ = entry["sensitivity"].get<double>(1.0);
+			if (entry["primary"].get<bool>(false))
+				primary = it->get();
 			position = std::min<std::size_t>(position, it - cameras.begin());
 			lenses.push_back(std::move(*it));
 			cameras.erase(it);
@@ -2358,6 +2366,8 @@ void PipelineHandlerExynosBECore::groupLenses(
 		owner->lenses_.push_back(owner.get());
 
 		for (auto it = std::next(lenses.begin()); it != lenses.end(); ++it) {
+			if (it->get() == primary)
+				owner->primary_ = it->get();
 			(*it)->owner_ = owner.get();
 			owner->lenses_.push_back(it->get());
 			owner->ownedLenses_.push_back(std::move(*it));
