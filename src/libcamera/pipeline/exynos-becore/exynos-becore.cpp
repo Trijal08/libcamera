@@ -1078,13 +1078,13 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 		return Invalid;
 
 	/*
-	 * The sensor is mounted a quarter turn from upright and nothing here
-	 * can undo it: a quarter turn is a transpose, this sensor exposes no
-	 * flip controls, and neither the front end nor MCSC transposes. So ask
-	 * the sensor what is achievable rather than asserting Rotate0 -- with
-	 * no transform available it reports the mounting orientation back, and
-	 * that is the honest answer. Claiming Rotate0 would tell an application
-	 * the frame is upright when it is 90 degrees off.
+	 * The sensor is mounted a quarter turn from upright, and only part of
+	 * that can be undone: a sensor's flips turn the image half a turn, but
+	 * a quarter turn is a transpose, which neither the front end nor MCSC
+	 * does. So ask the sensor what is achievable rather than asserting
+	 * Rotate0: it reports back what its flips can reach, which configure()
+	 * then has it read with. Claiming Rotate0 would tell an application the
+	 * frame is upright when it is 90 degrees off.
 	 */
 	Orientation requested = orientation;
 	combinedTransform_ = data_->sensor_->computeTransform(&orientation);
@@ -1272,7 +1272,10 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 	sensorFormat.code = data->sensorCode();
 	sensorFormat.size = data->sensorSize();
 
-	ret = data->sensor_->setFormat(&sensorFormat);
+	/* The flips the configuration settled on, which also decide the mosaic */
+	const Transform transform =
+		static_cast<ExynosBECoreCameraConfiguration *>(config)->combinedTransform_;
+	ret = data->sensor_->setFormat(&sensorFormat, transform);
 	if (ret)
 		return ret;
 
