@@ -1332,6 +1332,10 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 		if (ret)
 			return ret;
 
+		/* What ScalerCrop can cover in this mode: what the sensor reads */
+		data->properties_.set(properties::ScalerCropMaximum,
+				      ipaConfig.sensorInfo.analogCrop);
+
 		ipaConfig.sensorControls = data->sensor_->controls();
 
 		/*

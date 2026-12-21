@@ -39,6 +39,7 @@ enum class BECoreBlocks : uint16_t {
 	Dmsc,
 	LtmToneAdjust,
 	LtmGrid,
+	Crop,
 };
 
 namespace details {
@@ -65,6 +66,7 @@ BECORE_DEFINE_BLOCK_TYPE(ByrDns,	byr_dns,	BLOCK_BYR_DNS);
 BECORE_DEFINE_BLOCK_TYPE(Dmsc,		dmsc,		BLOCK_DMSC);
 BECORE_DEFINE_BLOCK_TYPE(LtmToneAdjust,	ltm_tone_adjust, BLOCK_LTM_TONE_ADJUST);
 BECORE_DEFINE_BLOCK_TYPE(LtmGrid,	ltm_grid,	BLOCK_LTM_GRID);
+BECORE_DEFINE_BLOCK_TYPE(Crop,		crop,		BLOCK_CROP);
 
 struct param_traits {
 	using id_type = BECoreBlocks;

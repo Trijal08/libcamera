@@ -88,6 +88,16 @@ struct IPASessionConfiguration {
 	} chain;
 
 	/*
+	 * Where the image the sensor sends lies on its pixel array, which is
+	 * what a ScalerCrop is given in, and that image's size, which is what
+	 * the back end's crop window is given in.
+	 */
+	struct {
+		Rectangle analogCrop;
+		Size outputSize;
+	} zoom;
+
+	/*
 	 * A raw stream runs the front end and nothing else -- no back-end
 	 * parameters buffer exists for it, and today no statistics are queued
 	 * either. Algorithms that only reach the back end sit out.
@@ -101,6 +111,11 @@ struct IPASessionConfiguration {
  * too; what a *particular* frame was given is in its frame context instead.
  */
 struct IPAActiveState {
+	/* The ScalerCrop frames are taken with until a request changes it */
+	struct {
+		Rectangle scalerCrop;
+	} zoom;
+
 	/*
 	 * `exposure` and `gainCode` are what the sensor is to be driven to,
 	 * whoever decided them -- the loop when an axis is automatic, a request
@@ -211,6 +226,10 @@ struct IPAFrameContext : public FrameContext {
 		int32_t state;
 		int32_t pauseState;
 	} af;
+
+	struct {
+		Rectangle scalerCrop;
+	} zoom;
 };
 
 struct IPAContext {
