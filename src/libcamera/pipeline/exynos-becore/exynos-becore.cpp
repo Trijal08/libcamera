@@ -47,6 +47,7 @@
 #include <linux/media.h>
 #include <linux/videodev2.h>
 
+#include <libcamera/base/file.h>
 #include <libcamera/base/log.h>
 #include <libcamera/base/utils.h>
 
@@ -73,6 +74,8 @@
 #include "libcamera/internal/request.h"
 #include "libcamera/internal/v4l2_subdevice.h"
 #include "libcamera/internal/v4l2_videodevice.h"
+#include "libcamera/internal/value_node.h"
+#include "libcamera/internal/yaml_parser.h"
 
 namespace libcamera {
 
@@ -205,6 +208,7 @@ public:
 	Size outputSize() const { return outputSize_; }
 
 	Size rawSize() const { return rawSize_; }
+	Size sensorSize() const { return sensorSize_; }
 
 	/*
 	 * Which of the receiver's pads this camera arrives on and which one it
@@ -308,6 +312,7 @@ public:
 private:
 	Size outputSize_;
 	Size rawSize_;
+	Size sensorSize_;
 	PixelFormat rawFormat_;
 	unsigned int sensorCode_ = 0;
 };
@@ -592,6 +597,29 @@ int ExynosBECoreCameraData::loadIPA()
 	/* Neither of the first two existed. */
 	if (tuningFile.empty())
 		tuningFile = ipa_->configurationFile("uncalibrated.yaml", "");
+
+	/*
+	 * The sensor mode, which is the largest one the sensor offers unless
+	 * the camera's tuning names another. A mode is a property of the
+	 * module as much as of the sensor -- the same part can sit behind a
+	 * lens that covers less of it, and its vendor then runs it cropped --
+	 * and the tuning file is where this camera, rather than its model,
+	 * is described.
+	 */
+	sensorSize_ = sensor_->resolution();
+	File file(tuningFile);
+	if (file.open(File::OpenModeFlag::ReadOnly)) {
+		std::unique_ptr<ValueNode> tuning = YamlParser::parse(file);
+		std::optional<std::vector<uint32_t>> size =
+			tuning ? (*tuning)["sensorSize"].get<std::vector<uint32_t>>()
+			       : std::nullopt;
+
+		if (size && size->size() == 2)
+			sensorSize_ = Size((*size)[0], (*size)[1]);
+		else if (size)
+			LOG(ExynosBECore, Error)
+				<< "sensorSize in " << tuningFile << " is not [ width, height ]";
+	}
 
 	IPACameraSensorInfo sensorInfo{};
 	int ret = sensor_->sensorInfo(&sensorInfo);
@@ -1237,7 +1265,7 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 
 	V4L2SubdeviceFormat sensorFormat = {};
 	sensorFormat.code = data->sensorCode();
-	sensorFormat.size = data->sensor_->resolution();
+	sensorFormat.size = data->sensorSize();
 
 	ret = data->sensor_->setFormat(&sensorFormat);
 	if (ret)

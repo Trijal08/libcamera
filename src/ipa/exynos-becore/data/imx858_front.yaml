@@ -10,6 +10,8 @@
 %YAML 1.1
 ---
 version: 1
+# The stock camera stack runs this module cropped, not at the full readout
+sensorSize: [ 3840, 2736 ]
 algorithms:
   # Auto exposure: mean relative luminance over the front end's exposure grid,
   # and a damped proportional step towards a target.
