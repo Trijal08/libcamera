@@ -42,7 +42,9 @@ public:
 			     ControlList &metadata) override;
 
 private:
-	std::optional<double> measure(const exynos_ispfe_stats_pdaf &pdaf) const;
+	std::optional<double> measure(const exynos_ispfe_stats_pdaf &pdaf,
+				      int *edge) const;
+	void stepTowards(IPAContext &context, int edge);
 
 	void setMode(IPAContext &context, int32_t mode);
 	void startScan(IPAContext &context);
@@ -54,6 +56,7 @@ private:
 
 	/* The last position and phase a step was taken from, for the secant. */
 	std::optional<std::pair<int32_t, double>> previous_;
+	double phaseSign_ = 1.0;
 
 	/* Frames left to ignore because the lens is still travelling. */
 	unsigned int settle_ = 0;
