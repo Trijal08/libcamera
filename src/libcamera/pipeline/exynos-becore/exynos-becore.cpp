@@ -133,10 +133,10 @@ const BayerFormat kBayerFormats[] = {
 	{ V4L2PixelFormat(V4L2_PIX_FMT_SGBRG10), MEDIA_BUS_FMT_SGBRG10_1X10, formats::SGBRG10 },
 };
 
-const BayerFormat *bayerFormat(const V4L2PixelFormat &fourcc)
+const BayerFormat *bayerFormat(unsigned int code)
 {
 	for (const BayerFormat &fmt : kBayerFormats) {
-		if (fmt.fourcc == fourcc)
+		if (fmt.code == code)
 			return &fmt;
 	}
 
@@ -498,16 +498,21 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 	/*
 	 * Which mosaic the receiver delivers is the sensor's, not a constant:
 	 * this phone's front camera reads out with both flip bits set, which
-	 * turns the same part's RGGB into BGGR. So take it from the node the
-	 * driver derived it on, and keep the pair -- the media-bus code for the
-	 * subdev chain, the pixel format for the stream -- rather than
-	 * recomputing either.
+	 * turns the same part's RGGB into BGGR. So take it from the sensor, and
+	 * keep the pair -- the media-bus code for the subdev chain, the pixel
+	 * format for the stream -- rather than recomputing either. Not from the
+	 * raw node: every camera shares it, so it holds whatever order the last
+	 * camera to stream left there.
 	 */
-	const auto *bayer = bayerFormat(format.fourcc);
+	const auto *bayer = decltype(bayerFormat(0)){};
+	for (unsigned int code : sensor_->mbusCodes()) {
+		bayer = bayerFormat(code);
+		if (bayer)
+			break;
+	}
 	if (!bayer) {
 		LOG(ExynosBECore, Error)
-			<< "The raw node reports " << format.fourcc
-			<< ", which is not a 10-bit Bayer mosaic";
+			<< sensor_->model() << " offers no 10-bit Bayer mosaic";
 		return -EINVAL;
 	}
 
