@@ -113,6 +113,8 @@ protected:
 	std::string logPrefix() const override;
 
 private:
+	void describeZoom(const IPACameraSensorInfo &info, bool raw);
+	void prepareCrop(const IPAFrameContext &frameContext, BECoreParams &params);
 	void setControls();
 	void reportParams(ControlList &metadata,
 			  const Control<std::span<const uint32_t>> &control,
@@ -283,6 +285,7 @@ int IPAExynosBECore::init(const IPASettings &settings,
 	int sensor = describeSensor(sensorInfo, sensorControls);
 	if (sensor)
 		return sensor;
+	describeZoom(sensorInfo, false);
 
 	/*
 	 * Before the algorithms are constructed, because whether autofocus
@@ -368,6 +371,8 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo,
 
 	describeLens(configInfo.lensControls);
 
+	describeZoom(configInfo.sensorInfo, configInfo.raw);
+
 	/*
 	 * The back end's geometry, and the ratio one tuning tree is keyed on.
 	 * The crop is the driver's own answer rather than this side's guess --
@@ -448,6 +453,17 @@ void IPAExynosBECore::queueRequest(uint32_t request, const ControlList &controls
 {
 	IPAFrameContext &frameContext = context_.frameContexts.alloc(request);
 
+	/* A crop outside the image the sensor reads out keeps the part inside */
+	const auto &scalerCrop = controls.get(controls::ScalerCrop);
+	if (scalerCrop) {
+		const Rectangle crop =
+			scalerCrop->boundedTo(context_.configuration.zoom.analogCrop);
+
+		if (!crop.isNull())
+			context_.activeState.zoom.scalerCrop = crop;
+	}
+	frameContext.zoom.scalerCrop = context_.activeState.zoom.scalerCrop;
+
 	for (const auto &a : algorithms()) {
 		Algorithm *algo = static_cast<Algorithm *>(a.get());
 
@@ -493,6 +509,62 @@ void IPAExynosBECore::reportParams(ControlList &metadata,
 	metadata.set(control,
 		     std::span<const uint32_t>(reinterpret_cast<const uint32_t *>(data),
 					  bytes / sizeof(uint32_t)));
+}
+
+/*
+ * Digital zoom, down to an eighth of the image: ScalerCrop is given on the
+ * pixel array, inside the part of it the sensor reads out in the mode the
+ * camera runs in -- the default one until a configuration names another. A
+ * raw stream has no back end to crop, so it offers none.
+ */
+void IPAExynosBECore::describeZoom(const IPACameraSensorInfo &info, bool raw)
+{
+	auto &zoom = context_.configuration.zoom;
+
+	zoom.analogCrop = info.analogCrop;
+	zoom.outputSize = info.outputSize;
+	context_.activeState.zoom.scalerCrop = zoom.analogCrop;
+	if (raw || zoom.analogCrop.isNull()) {
+		context_.ctrlMap.erase(&controls::ScalerCrop);
+		return;
+	}
+
+	const Rectangle &full = zoom.analogCrop;
+	context_.ctrlMap[&controls::ScalerCrop] =
+		ControlInfo(Rectangle(full.x, full.y, full.size() / 8), full, full);
+}
+
+/*
+ * The back end's crop window for a frame's ScalerCrop: the same rectangle,
+ * moved from the pixel array into the image the sensor sends, and kept on
+ * whole quads of the colour pattern, which is what the driver takes. Sent
+ * with every frame, as a window or as the whole image, so the driver never
+ * runs on a zoom a request has since undone.
+ */
+void IPAExynosBECore::prepareCrop(const IPAFrameContext &frameContext,
+				  BECoreParams &params)
+{
+	const auto &zoom = context_.configuration.zoom;
+	const Rectangle &crop = frameContext.zoom.scalerCrop;
+	auto block = params.block<BECoreBlocks::Crop>();
+
+	if (crop == zoom.analogCrop) {
+		block.setEnabled(false);
+		return;
+	}
+
+	const Rectangle window =
+		crop.translatedBy(-zoom.analogCrop.topLeft())
+			.scaledBy(zoom.outputSize, zoom.analogCrop.size())
+			.boundedTo(Rectangle(zoom.outputSize));
+	const unsigned int left = window.x & ~1;
+	const unsigned int top = window.y & ~1;
+
+	block.setEnabled(true);
+	block->left = left;
+	block->top = top;
+	block->width = std::max(2U, (window.x + window.width - left) & ~1U);
+	block->height = std::max(2U, (window.y + window.height - top) & ~1U);
 }
 
 /* The parameters for one frame, and the metadata describing it. */
@@ -558,6 +630,7 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 
 	for (const auto &algo : algorithms())
 		algo->prepare(context_, request, frameContext, &params);
+	prepareCrop(frameContext, backEnd);
 
 	/*
 	 * Collected here rather than in process(), because this is the frame
@@ -565,6 +638,8 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 	 * note at the top of this file.
 	 */
 	ControlList metadata(controls::controls);
+	if (haveBackEnd)
+		metadata.set(controls::ScalerCrop, frameContext.zoom.scalerCrop);
 	for (const auto &a : algorithms()) {
 		Algorithm *algo = static_cast<Algorithm *>(a.get());
 
