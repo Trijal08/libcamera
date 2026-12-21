@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -80,6 +81,12 @@ private:
 	std::vector<Illuminant> locus_;
 	std::vector<Prior> priors_;
 	double damping_ = 0.5;
+	/* Where a stream starts without a white balance of its own */
+	double startTemperature_ = 5000.0;
+	/* The white balance the last stream of this camera ended with */
+	std::optional<WhiteBalanceGains> lastGains_;
+	/* The first estimate of a stream is taken whole */
+	bool settled_ = false;
 	double deltaLimit_ = 0.2;
 	double priorWeight_ = 1.0;
 	double minUsableFraction_ = 0.5;
