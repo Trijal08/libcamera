@@ -123,7 +123,8 @@ int Af::init(IPAContext &context, const ValueNode &tuningData)
 	 * the sensor's two phase images is the left one, so a module that reads
 	 * out mirrored relative to the one tuned above sees it reversed.
 	 */
-	phaseSign_ = tuningData["invertPhase"].get<bool>(false) ? -1.0 : 1.0;
+	tunedPhaseSign_ = tuningData["invertPhase"].get<bool>(false) ? -1.0 : 1.0;
+	phaseSign_ = tunedPhaseSign_;
 
 	/*
 	 * Continuous rather than libcamera's recommended AfModeManual, because
@@ -174,10 +175,12 @@ int Af::init(IPAContext &context, const ValueNode &tuningData)
  * A configuration restarts the loop from nothing: the lens is wherever it was
  * left, and the scene in front of it is not this algorithm's to remember.
  */
-int Af::configure(IPAContext &context,
-		  [[maybe_unused]] const IPAConfigInfo &configInfo)
+int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
 {
 	IPAActiveState &state = context.activeState;
+
+	/* A mirrored readout swaps the two phase images, and so the sign */
+	phaseSign_ = tunedPhaseSign_ * (configInfo.mirrored ? -1.0 : 1.0);
 
 	state.af.position.reset();
 	state.af.mode = defaultMode_;

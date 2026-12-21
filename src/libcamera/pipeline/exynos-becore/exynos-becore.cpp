@@ -1552,6 +1552,7 @@ int PipelineHandlerExynosBECore::configureLens(ExynosBECoreCameraData *data,
 		ipa::exynos_becore::IPAConfigInfo ipaConfig{};
 
 		ipaConfig.raw = data->rawActive_;
+		ipaConfig.mirrored = !!(data->transform_ & Transform::HFlip);
 
 		/*
 		 * The light carries over to the next stream, and from one lens
