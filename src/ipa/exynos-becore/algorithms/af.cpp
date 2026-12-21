@@ -118,6 +118,12 @@ int Af::init(IPAContext &context, const ValueNode &tuningData)
 	settleFrames_ = tuningData["settleFrames"].get<uint32_t>(kSettleFrames);
 	maxSteps_ = tuningData["maxSteps"].get<uint32_t>(kMaxSteps);
 	maxFlat_ = tuningData["maxFlat"].get<uint32_t>(kMaxFlat);
+	/*
+	 * Which way the phase turns as the lens moves out depends on which of
+	 * the sensor's two phase images is the left one, so a module that reads
+	 * out mirrored relative to the one tuned above sees it reversed.
+	 */
+	phaseSign_ = tuningData["invertPhase"].get<bool>(false) ? -1.0 : 1.0;
 
 	/*
 	 * Continuous rather than libcamera's recommended AfModeManual, because
@@ -265,8 +271,11 @@ void Af::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
  * a result -- and it is what the driver's own publish predicate is built on,
  * so a buffer that gets here has already passed it.
  */
-std::optional<double> Af::measure(const exynos_ispfe_stats_pdaf &pdaf) const
+std::optional<double> Af::measure(const exynos_ispfe_stats_pdaf &pdaf,
+				  int *edge) const
 {
+	*edge = 0;
+
 	if (!pdaf.windows || pdaf.disparities < 3 ||
 	    pdaf.disparities > EXYNOS_ISPFE_PDAF_DISPARITIES)
 		return {};
@@ -296,18 +305,20 @@ std::optional<double> Af::measure(const exynos_ispfe_stats_pdaf &pdaf) const
 	 * A peak against either end has no parabola to fit and no maximum
 	 * inside the range: the subject is further away than the block's
 	 * disparity window reaches, so this frame says which way and not how
-	 * far. Refusing it costs a step; taking it would put the interpolation
-	 * outside the data.
+	 * far. Taking it as a phase would put the interpolation outside the
+	 * data; the direction is reported instead, signed like a phase.
 	 */
-	if (k == 0 || k == n - 1)
+	if (k == 0 || k == n - 1) {
+		*edge = (k == 0 ? -1 : 1) * static_cast<int>(phaseSign_);
 		return {};
+	}
 
 	double a = ncc[k - 1], b = ncc[k], c = ncc[k + 1];
 	double curvature = a - 2 * b + c;
 	if (curvature >= 0.0)
 		return {};
 
-	return k + 0.5 * (a - c) / curvature + pdaf.disparity_start;
+	return phaseSign_ * (k + 0.5 * (a - c) / curvature + pdaf.disparity_start);
 }
 
 void Af::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
@@ -345,7 +356,24 @@ void Af::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		return;
 	}
 
-	std::optional<double> phase = measure(stats->pdaf);
+	int edge;
+	std::optional<double> phase = measure(stats->pdaf, &edge);
+	if (!phase && edge) {
+		/*
+		 * Far enough out of focus that the phase is off the end of the
+		 * block's window. The direction is known, so go that way by a
+		 * fixed fraction of the travel until the peak comes inside.
+		 */
+		flat_ = 0;
+		if (state.af.state != controls::AfStateScanning)
+			startScan(context);
+		if (steps_ >= maxSteps_) {
+			endScan(context, controls::AfStateFailed);
+			return;
+		}
+		stepTowards(context, edge);
+		return;
+	}
 	if (!phase) {
 		LOG(ExynosBECoreAf, Debug)
 			<< "No peak: " << stats->pdaf.windows << " windows, "
@@ -514,6 +542,40 @@ void Af::step(IPAContext &context, double phase)
 		<< "Step " << steps_ << ": slope " << slope_ << ", " << position
 		<< " -> " << next;
 
+	state.af.position = next;
+	settle_ = settleFrames_;
+	steps_++;
+}
+
+/*
+ * A step for a measurement off the end of the disparity window: an eighth of
+ * the lens's travel in the direction the phase points. It is not a point on the
+ * phase curve, so it does not take part in the secant.
+ */
+void Af::stepTowards(IPAContext &context, int edge)
+{
+	const IPASessionConfiguration &config = context.configuration;
+	IPAActiveState &state = context.activeState;
+
+	int32_t position = state.af.position.value_or(config.af.defPosition);
+	int32_t stride = std::max<int32_t>(1, (config.af.maxPosition - config.af.minPosition) / 8);
+	int32_t next = std::clamp<int32_t>(position - edge * stride,
+					   config.af.minPosition,
+					   config.af.maxPosition);
+
+	if (next == position) {
+		LOG(ExynosBECoreAf, Debug)
+			<< "Stalled at " << position << ", phase off the "
+			<< (edge > 0 ? "high" : "low") << " end";
+		endScan(context, controls::AfStateFailed);
+		return;
+	}
+
+	LOG(ExynosBECoreAf, Debug)
+		<< "Step " << steps_ << ": phase off the "
+		<< (edge > 0 ? "high" : "low") << " end, " << position << " -> " << next;
+
+	previous_.reset();
 	state.af.position = next;
 	settle_ = settleFrames_;
 	steps_++;
