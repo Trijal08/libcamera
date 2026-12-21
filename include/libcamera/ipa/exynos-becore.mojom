@@ -54,6 +54,9 @@ struct IPAConfigInfo {
 	 */
 	float exposure;
 	uint32 colourTemperature;
+
+	/* The sensor reads each row mirrored, against how its tuning was taken */
+	bool mirrored;
 };
 
 interface IPAExynosBECoreInterface {

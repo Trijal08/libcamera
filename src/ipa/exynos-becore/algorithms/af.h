@@ -56,6 +56,7 @@ private:
 
 	/* The last position and phase a step was taken from, for the secant. */
 	std::optional<std::pair<int32_t, double>> previous_;
+	double tunedPhaseSign_ = 1.0;
 	double phaseSign_ = 1.0;
 
 	/* Frames left to ignore because the lens is still travelling. */
