@@ -346,6 +346,7 @@ public:
 	bool usable_ = true;
 
 	void placeLenses();
+	void keepControls(const ControlList &controls);
 	Rectangle alignCrop(const Rectangle &crop) const;
 	ExynosBECoreCameraData *lensFor(const Rectangle &crop) const;
 	Rectangle toSensor(const Rectangle &crop) const
@@ -364,6 +365,15 @@ public:
 	Rectangle zoom_;
 	ExynosBECoreCameraData *switchTo_ = nullptr;
 	std::deque<Request *> waiting_;
+
+	/*
+	 * Every control the application has set and not changed since, for a
+	 * lens taking over: an application sets a mode once, and the lens it
+	 * set it on is not the one that needs it now. controlsStale_ marks a
+	 * lens configured since it was last sent them.
+	 */
+	ControlList appControls_{ controls::controls };
+	bool controlsStale_ = false;
 
 	/*
 	 * The scene as the owner last measured it -- the exposure it took, in
@@ -708,6 +718,17 @@ Rectangle ExynosBECoreCameraData::alignCrop(const Rectangle &crop) const
 
 	return crop.translatedBy(Point(std::lround(dx), std::lround(dy)))
 		.enclosedIn(field_);
+}
+
+/* Triggers act once, on the lens they were sent to; the rest stay set */
+void ExynosBECoreCameraData::keepControls(const ControlList &controls)
+{
+	for (const auto &[id, value] : controls) {
+		if (id == controls::AF_TRIGGER || id == controls::draft::AE_PRECAPTURE_TRIGGER)
+			continue;
+
+		appControls_.set(id, value);
+	}
 }
 
 /*
@@ -1553,6 +1574,7 @@ int PipelineHandlerExynosBECore::configureLens(ExynosBECoreCameraData *data,
 
 		ipaConfig.raw = data->rawActive_;
 		ipaConfig.mirrored = !!(data->transform_ & Transform::HFlip);
+		data->controlsStale_ = true;
 
 		/*
 		 * The light carries over to the next stream, and from one lens
@@ -1716,6 +1738,9 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 
 	if (otherCameraRunning(camera))
 		return -EBUSY;
+
+	if (controls && !owner->lenses_.empty())
+		owner->keepControls(*controls);
 
 	/* A crop to start at may call for another lens than configure() chose */
 	const auto crop = controls ? controls->get(controls::ScalerCrop) : std::nullopt;
@@ -1947,6 +1972,7 @@ void PipelineHandlerExynosBECore::processWaiting(ExynosBECoreCameraData *owner)
 
 		owner->waiting_.pop_front();
 		owner->zoom_ = zoom;
+		owner->keepControls(request->controls());
 
 		if (queueFrame(lens, request))
 			cancelRequest(request);
@@ -2050,8 +2076,16 @@ int PipelineHandlerExynosBECore::queueFrame(ExynosBECoreCameraData *data,
 	if (data->owner_->lenses_.empty()) {
 		data->ipa_->queueRequest(frame, request->controls());
 	} else {
-		/* Every request of a camera of several lenses says where its view is */
+		/*
+		 * Every request of a camera of several lenses says where its
+		 * view is, and the first to a lens since it was configured what
+		 * the application set before -- the request's own wins.
+		 */
 		ControlList controls = request->controls();
+		if (data->controlsStale_) {
+			controls.merge(data->owner_->appControls_);
+			data->controlsStale_ = false;
+		}
 		controls.set(controls::ScalerCrop, data->toSensor(data->owner_->zoom_));
 		data->ipa_->queueRequest(frame, controls);
 	}
