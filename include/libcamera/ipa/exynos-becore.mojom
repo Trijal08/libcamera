@@ -45,6 +45,15 @@ struct IPAConfigInfo {
 	 * *after* the reset, which means here.
 	 */
 	libcamera.ControlInfoMap lensControls;
+
+	/*
+	 * Where the loops are to start, rather than from their defaults, when
+	 * the scene is known from the stream before -- of this sensor or of
+	 * another of the same camera: the exposure, in microseconds at unity
+	 * gain, and the colour temperature. Zero where nothing is known.
+	 */
+	float exposure;
+	uint32 colourTemperature;
 };
 
 interface IPAExynosBECoreInterface {
