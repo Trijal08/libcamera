@@ -35,6 +35,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <optional>
 #include <stdint.h>
@@ -83,6 +84,9 @@ namespace ipa::exynos_becore {
  * an order of magnitude and costs a few kilobytes.
  */
 constexpr unsigned int kMaxFrameContexts = 16;
+
+/* As often as the eye is served by exposure, focus and colour moving */
+static constexpr utils::Duration kLoopPeriod = 1.0s / 60;
 
 class IPAExynosBECore : public IPAExynosBECoreInterface, public Module
 {
@@ -149,6 +153,16 @@ private:
 	int32_t sentExposure_ = 0;
 	int32_t sentGainCode_ = 0;
 	bool haveSent_ = false;
+	int32_t sentFrameLength_ = 0;
+
+	/*
+	 * The loops run on every loopInterval_th frame: at a high rate the rest
+	 * keep the parameters composed for the one before, of which the crop is
+	 * the part an application watches move.
+	 */
+	unsigned int loopInterval_ = 1;
+	std::optional<Rectangle> composedCrop_;
+	bool loopFrame(uint32_t request) const { return request % loopInterval_ == 0; }
 
 	/* And to the lens, which is unset until a position has been decided. */
 	std::optional<int32_t> sentPosition_;
@@ -214,6 +228,19 @@ int IPAExynosBECore::describeSensor(const IPACameraSensorInfo &info,
 	config.sensor.lineDuration = info.pixelRate
 				   ? info.minLineLength * 1.0s / info.pixelRate
 				   : 0.0s;
+
+	/*
+	 * The blanking the sensor starts with goes with the longest exposure it
+	 * then allows, and what separates the two holds at any blanking.
+	 */
+	auto vblank = controls.find(V4L2_CID_VBLANK);
+	config.sensor.height = info.outputSize.height;
+	config.sensor.minFrameLength = info.minFrameLength;
+	config.sensor.maxFrameLength = info.maxFrameLength;
+	config.sensor.exposureMargin =
+		vblank == controls.end() ? 0 :
+		config.sensor.height + vblank->second.def().get<int32_t>() -
+		config.sensor.maxExposure;
 
 	if (info.minLineLength != info.maxLineLength)
 		LOG(IPAExynosBECore, Warning)
@@ -406,6 +433,10 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo,
 				      std::to_string(config.af.maxPosition)
 			    : std::string());
 
+	loopInterval_ = std::max<unsigned int>(
+		1, std::lround(kLoopPeriod / (configInfo.minFrameDuration * 1.0us)));
+	composedCrop_.reset();
+
 	for (const auto &a : algorithms()) {
 		Algorithm *algo = static_cast<Algorithm *>(a.get());
 
@@ -596,6 +627,15 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 	frameContext.sensor.exposure = context_.activeState.agc.exposure;
 	frameContext.sensor.gainCode = context_.activeState.agc.gainCode;
 
+	if (haveBackEnd && !loopFrame(request) &&
+	    composedCrop_ == frameContext.zoom.scalerCrop) {
+		ControlList metadata(controls::controls);
+		metadata.set(controls::ScalerCrop, frameContext.zoom.scalerCrop);
+		metadataReady.emit(request, metadata, false);
+		paramsComputed.emit(request, 0, 0);
+		return;
+	}
+
 	/*
 	 * A raw stream has no back-end buffer to send, and every algorithm
 	 * still runs into a scratch one.
@@ -675,6 +715,7 @@ void IPAExynosBECore::fillParams(uint32_t request, uint32_t bufferId,
 	}
 
 	metadataReady.emit(request, metadata, false);
+	composedCrop_ = frameContext.zoom.scalerCrop;
 
 	/* Nothing is sent from the scratch buffer, so it has no length. */
 	paramsComputed.emit(request, haveBackEnd ? backEnd.bytesused() : 0,
@@ -740,6 +781,26 @@ void IPAExynosBECore::processStats(uint32_t request, uint32_t bufferId,
 			sensorControls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
 
 	ControlList metadata(controls::controls);
+	const auto &sensor = context_.configuration.sensor;
+
+	if (sensorControls.contains(V4L2_CID_VBLANK)) {
+		const int32_t lines = sensor.height +
+			sensorControls.get(V4L2_CID_VBLANK).get<int32_t>();
+
+		metadata.set(controls::FrameDuration,
+			     static_cast<int64_t>(lines * sensor.lineDuration / 1.0us));
+	}
+
+	if (!loopFrame(request)) {
+		metadata.set(controls::ExposureTime,
+			     static_cast<int32_t>(frameContext.sensor.exposure *
+						  sensor.lineDuration / 1.0us));
+		metadata.set(controls::AnalogueGain,
+			     static_cast<float>(context_.camHelper->gain(
+				     frameContext.sensor.gainCode)));
+		metadataReady.emit(request, metadata, true);
+		return;
+	}
 
 	for (const auto &a : algorithms()) {
 		Algorithm *algo = static_cast<Algorithm *>(a.get());
@@ -785,8 +846,16 @@ void IPAExynosBECore::setControls()
 {
 	const IPAActiveState &state = context_.activeState;
 
+	const auto &config = context_.configuration.sensor;
+
+	/* The frame rate is held while the exposure fits in it, and gives after */
+	const int32_t frameLength =
+		std::clamp(state.agc.exposure + config.exposureMargin,
+			   state.agc.minFrameLength, state.agc.maxFrameLength);
+
 	bool sensor = !haveSent_ || state.agc.exposure != sentExposure_ ||
-		      state.agc.gainCode != sentGainCode_;
+		      state.agc.gainCode != sentGainCode_ ||
+		      frameLength != sentFrameLength_;
 	bool lens = state.af.position &&
 		    (!sentPosition_ || *state.af.position != *sentPosition_);
 
@@ -797,6 +866,7 @@ void IPAExynosBECore::setControls()
 	ControlList focus(context_.lensControls);
 
 	if (sensor) {
+		step.set(V4L2_CID_VBLANK, frameLength - config.height);
 		step.set(V4L2_CID_EXPOSURE, state.agc.exposure);
 		step.set(V4L2_CID_ANALOGUE_GAIN, state.agc.gainCode);
 	}
@@ -809,6 +879,7 @@ void IPAExynosBECore::setControls()
 	if (sensor) {
 		sentExposure_ = state.agc.exposure;
 		sentGainCode_ = state.agc.gainCode;
+		sentFrameLength_ = frameLength;
 		haveSent_ = true;
 	}
 

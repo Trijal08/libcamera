@@ -161,17 +161,54 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 	return 0;
 }
 
+/*
+ * How long a frame may take, which bounds how long it may be exposed.
+ *
+ * The shortest is what the frame rate is held at while the light allows it,
+ * and the longest what it may fall to when it does not: setControls() stretches
+ * the frame to the exposure between the two.
+ */
+void Agc::setFrameLimits(IPAContext &context, utils::Duration minDuration,
+			 utils::Duration maxDuration)
+{
+	auto &sensor = context.configuration.sensor;
+	auto &agc = context.activeState.agc;
+
+	auto lines = [&](utils::Duration duration) {
+		return std::clamp<int32_t>(std::lround(duration / sensor.lineDuration),
+					   sensor.minFrameLength, sensor.maxFrameLength);
+	};
+
+	agc.minFrameLength = lines(minDuration);
+	agc.maxFrameLength = std::max(agc.minFrameLength, lines(maxDuration));
+	sensor.maxExposure = agc.maxFrameLength - sensor.exposureMargin;
+
+	setLimits(sensor.minExposure * sensor.lineDuration,
+		  sensor.maxExposure * sensor.lineDuration,
+		  context.camHelper->gain(sensor.minGainCode),
+		  context.camHelper->gain(sensor.maxGainCode), {});
+
+	agc.exposure = std::min(agc.exposure, sensor.maxExposure);
+}
+
 int Agc::configure(IPAContext &context, const IPAConfigInfo &configInfo)
 {
 	const IPASessionConfiguration &config = context.configuration;
 	IPAActiveState &state = context.activeState;
+
+	AgcMeanLuminance::configure(config.sensor.lineDuration,
+				    context.camHelper.get());
+	state.agc.exposure = 0;
+	setFrameLimits(context, configInfo.minFrameDuration * 1.0us,
+		       configInfo.maxFrameDuration * 1.0us);
 
 	/*
 	 * The control's own default, not its minimum. Seeding at the minimum
 	 * hands the sensor one line of exposure on the first step, and a loop
 	 * that starts from black takes a second to climb out of it.
 	 */
-	state.agc.exposure = config.sensor.defExposure;
+	state.agc.exposure = std::min(config.sensor.defExposure,
+				      config.sensor.maxExposure);
 	state.agc.gainCode = config.sensor.defGainCode;
 
 	/*
@@ -203,14 +240,6 @@ int Agc::configure(IPAContext &context, const IPAConfigInfo &configInfo)
 	state.agc.autoGain = true;
 
 	registerControls(context);
-
-	AgcMeanLuminance::configure(config.sensor.lineDuration,
-				    context.camHelper.get());
-
-	setLimits(config.sensor.minExposure * config.sensor.lineDuration,
-		  config.sensor.maxExposure * config.sensor.lineDuration,
-		  context.camHelper->gain(config.sensor.minGainCode),
-		  context.camHelper->gain(config.sensor.maxGainCode), {});
 
 	return 0;
 }
@@ -455,6 +484,11 @@ void Agc::queueRequest(IPAContext &context,
 		       const ControlList &controls)
 {
 	IPAActiveState &state = context.activeState;
+
+	const auto &frameLimits = controls.get(controls::FrameDurationLimits);
+	if (frameLimits)
+		setFrameLimits(context, (*frameLimits)[0] * 1.0us,
+			       (*frameLimits)[1] * 1.0us);
 
 	const auto &metering = controls.get(controls::AeMeteringMode);
 	if (metering)

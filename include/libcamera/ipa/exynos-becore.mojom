@@ -57,6 +57,10 @@ struct IPAConfigInfo {
 
 	/* The sensor reads each row mirrored, against how its tuning was taken */
 	bool mirrored;
+
+	/* How long a frame may take, at least and at most, in microseconds */
+	float minFrameDuration;
+	float maxFrameDuration;
 };
 
 interface IPAExynosBECoreInterface {
@@ -91,6 +95,11 @@ interface IPAExynosBECoreInterface {
 };
 
 interface IPAExynosBECoreEventInterface {
+	/*
+	 * Zero bytes in both says the frame keeps the parameters in force: the
+	 * loops run no faster than they are any use, which at a high frame
+	 * rate is not every frame.
+	 */
 	paramsComputed(uint32 request, uint32 bytesused,
 		       uint32 frontEndBytesused);
 	/*

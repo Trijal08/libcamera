@@ -52,6 +52,8 @@ private:
 	bool meter(const exynos_ispfe_stats_ae &ae);
 	void buildWeights(unsigned int rows, unsigned int columns) const;
 	void registerControls(IPAContext &context) const;
+	void setFrameLimits(IPAContext &context, utils::Duration minDuration,
+			    utils::Duration maxDuration);
 
 	/*
 	 * The per-region luma of the frame the statistics describe, in grid

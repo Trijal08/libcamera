@@ -107,11 +107,17 @@ namespace {
 static constexpr unsigned int kMaxQueuedRequests = 8;
 
 /*
- * The largest frame the GDC corrects. It warps about 370 million pixels a
- * second at its idle clock: a 4K frame in some 22 ms, which keeps up with
- * the back end at 30 fps but not much further.
+ * How fast the GDC warps, in pixels a second: a 1920x1440 frame takes 3.7 ms
+ * at the clock the back end holds for a stream of 30 frames a second, and it
+ * is taken here with room to spare.
  */
-static constexpr unsigned int kWarpMaxPixels = 3840 * 2160;
+static constexpr double kWarpPixelRate = 600e6;
+
+/* What a camera runs at until an application says: 30 frames a second */
+static constexpr utils::Duration kDefaultFrameDuration = 1.0s / 30;
+
+/* A mode counts as fast enough for a duration it misses by this little */
+static constexpr double kFrameDurationMargin = 1.02;
 
 /* How far inside a narrower lens's view a crop must be to move to it: 1/32 */
 static constexpr int kLensMargin = 32;
@@ -227,7 +233,31 @@ public:
 	Size outputSize() const { return outputSize_; }
 
 	Size rawSize() const { return rawSize_; }
-	Size sensorSize() const { return sensorSize_; }
+	Size sensorSize() const { return mode_->size; }
+
+	/* One of the sensor's modes, and the shortest frame it can take in it */
+	struct SensorMode {
+		Size size;
+		utils::Duration minFrameDuration;
+	};
+	int probeModes();
+	const SensorMode *modeFor(const Size &size) const;
+	utils::Duration minFrameDuration() const;
+	/* The shortest frame of the stream configured */
+	utils::Duration frameDuration() const
+	{
+		return std::max(owner_->minDuration_, mode_->minFrameDuration);
+	}
+	void setFrameLimits(const ControlList &controls);
+
+	std::vector<SensorMode> modes_;
+	const SensorMode *defaultMode_ = nullptr;
+	const SensorMode *mode_ = nullptr;
+	/* The duration it was last configured for */
+	utils::Duration configuredFor_ = 0s;
+	/* How long a frame may take, as the owner was last asked */
+	utils::Duration minDuration_ = kDefaultFrameDuration;
+	utils::Duration maxDuration_ = kDefaultFrameDuration;
 
 	/*
 	 * Which of the receiver's pads this camera arrives on and which one it
@@ -339,6 +369,7 @@ public:
 	void completeFrame(std::map<unsigned int, FrameInfo>::iterator it);
 	void imageArrived(std::map<unsigned int, FrameInfo>::iterator it,
 			  uint64_t timestamp);
+	void queueImage(FrameInfo &info);
 	void cancelFrame(Request *request);
 
 	/*
@@ -427,7 +458,6 @@ public:
 private:
 	Size outputSize_;
 	Size rawSize_;
-	Size sensorSize_;
 	PixelFormat rawFormat_;
 	unsigned int sensorCode_ = 0;
 };
@@ -598,7 +628,8 @@ int ExynosBECoreCameraData::init(MediaEntity *sensorEntity)
 	std::unordered_map<uint32_t, DelayedControls::ControlParams> delays = {
 		{ V4L2_CID_ANALOGUE_GAIN, { 2, false } },
 		{ V4L2_CID_EXPOSURE, { 2, false } },
-		{ V4L2_CID_VBLANK, { 2, false } },
+		/* First, because the exposure is bounded by it */
+		{ V4L2_CID_VBLANK, { 2, true } },
 	};
 	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(),
 							  delays);
@@ -793,6 +824,11 @@ ExynosBECoreCameraData *ExynosBECoreCameraData::lensFor(const Rectangle &crop) c
 		if (!lens->usable_)
 			continue;
 
+		/* A lens that cannot keep the rate leaves it to a wider one */
+		if (lens != lenses_.front() &&
+		    lens->minFrameDuration() > minDuration_ * kFrameDurationMargin)
+			continue;
+
 		if (lens != active_) {
 			const int dx = field.width / kLensMargin;
 			const int dy = field.height / kLensMargin;
@@ -807,6 +843,102 @@ ExynosBECoreCameraData *ExynosBECoreCameraData::lensFor(const Rectangle &crop) c
 	}
 
 	return lenses_.front();
+}
+
+/*
+ * What each of the sensor's modes can do, which only the sensor set to it says:
+ * how short a frame can be is its line length and its smallest blanking. The
+ * full readout is set last, for whatever describes the sensor next.
+ */
+int ExynosBECoreCameraData::probeModes()
+{
+	std::vector<Size> sizes = sensor_->sizes(sensorCode());
+	std::sort(sizes.begin(), sizes.end());
+
+	for (const Size &size : sizes) {
+		V4L2SubdeviceFormat format = {};
+		format.code = sensorCode();
+		format.size = size;
+
+		IPACameraSensorInfo info{};
+		int ret = sensor_->setFormat(&format);
+		if (!ret)
+			ret = sensor_->sensorInfo(&info);
+		if (ret)
+			return ret;
+		if (format.size != size || !info.pixelRate)
+			continue;
+
+		const utils::Duration line = info.minLineLength * 1.0s / info.pixelRate;
+		modes_.push_back({ size, info.minFrameLength * line });
+
+		LOG(ExynosBECore, Debug)
+			<< sensor_->model() << " " << size << " takes "
+			<< modes_.back().minFrameDuration << " a frame";
+	}
+
+	return modes_.empty() ? -EINVAL : 0;
+}
+
+utils::Duration ExynosBECoreCameraData::minFrameDuration() const
+{
+	return std::min_element(modes_.begin(), modes_.end(),
+				[](const SensorMode &a, const SensorMode &b) {
+					return a.minFrameDuration < b.minFrameDuration;
+				})->minFrameDuration;
+}
+
+/*
+ * The mode for a stream of a size, at the frame rate the owner was asked for.
+ *
+ * The default one, which reads the whole array, up to the rate cameras run at.
+ * Above it, of those fast enough the one that keeps the most width, and of
+ * those as wide the one closest to the stream's shape: rows the crop drops cost
+ * a frame as much as those it keeps. When none is fast enough, the fastest, if
+ * any is faster than the default.
+ */
+const ExynosBECoreCameraData::SensorMode *
+ExynosBECoreCameraData::modeFor(const Size &size) const
+{
+	const utils::Duration limit = owner_->minDuration_ * kFrameDurationMargin;
+
+	if (rawActive_ || (owner_->minDuration_ * kFrameDurationMargin >= kDefaultFrameDuration &&
+			   defaultMode_->minFrameDuration <= limit))
+		return defaultMode_;
+
+	const double ratio = static_cast<double>(size.width) / size.height;
+	auto mismatch = [&](const SensorMode &mode) {
+		return std::abs(static_cast<double>(mode.size.width) / mode.size.height - ratio);
+	};
+
+	const SensorMode *best = nullptr;
+	for (const SensorMode &mode : modes_) {
+		if (mode.minFrameDuration > limit)
+			continue;
+		if (!best || mode.size.width > best->size.width ||
+		    (mode.size.width == best->size.width && mismatch(mode) < mismatch(*best)))
+			best = &mode;
+	}
+	if (best)
+		return best;
+
+	best = defaultMode_;
+	for (const SensorMode &mode : modes_)
+		if (mode.minFrameDuration * kFrameDurationMargin < best->minFrameDuration)
+			best = &mode;
+
+	return best;
+}
+
+/* Take the frame duration an application asks for, if this request does */
+void ExynosBECoreCameraData::setFrameLimits(const ControlList &controls)
+{
+	const auto limits = controls.get(controls::FrameDurationLimits);
+	if (!limits || (*limits)[0] <= 0)
+		return;
+
+	minDuration_ = std::chrono::microseconds((*limits)[0]);
+	maxDuration_ = std::chrono::microseconds(std::max((*limits)[0], (*limits)[1]));
 }
 
 int ExynosBECoreCameraData::loadIPA()
@@ -859,7 +991,11 @@ int ExynosBECoreCameraData::loadIPA()
 	 * and the tuning file is where this camera, rather than its model,
 	 * is described.
 	 */
-	sensorSize_ = sensor_->resolution();
+	int ret = probeModes();
+	if (ret)
+		return ret;
+
+	Size sensorSize = sensor_->resolution();
 	File file(tuningFile);
 	if (file.open(File::OpenModeFlag::ReadOnly)) {
 		std::unique_ptr<ValueNode> tuning = YamlParser::parse(file);
@@ -868,14 +1004,25 @@ int ExynosBECoreCameraData::loadIPA()
 			       : std::nullopt;
 
 		if (size && size->size() == 2)
-			sensorSize_ = Size((*size)[0], (*size)[1]);
+			sensorSize = Size((*size)[0], (*size)[1]);
 		else if (size)
 			LOG(ExynosBECore, Error)
 				<< "sensorSize in " << tuningFile << " is not [ width, height ]";
 	}
 
+	auto named = std::find_if(modes_.begin(), modes_.end(),
+				  [&](const SensorMode &mode) {
+					  return mode.size == sensorSize;
+				  });
+	if (named == modes_.end()) {
+		LOG(ExynosBECore, Error)
+			<< sensor_->model() << " has no " << sensorSize << " mode";
+		return -EINVAL;
+	}
+	defaultMode_ = mode_ = &*named;
+
 	IPACameraSensorInfo sensorInfo{};
-	int ret = sensor_->sensorInfo(&sensorInfo);
+	ret = sensor_->sensorInfo(&sensorInfo);
 	if (ret)
 		return ret;
 
@@ -916,6 +1063,16 @@ void ExynosBECoreCameraData::updateControls()
 
 	for (const auto &control : ipaControls_)
 		controls[control.first] = control.second;
+
+	/* As fast as any of the camera's sensors, and as slow as is any use */
+	utils::Duration fastest = minFrameDuration();
+	for (const ExynosBECoreCameraData *lens : lenses_)
+		fastest = std::min(fastest, lens->minFrameDuration());
+
+	const int64_t defaultDuration = kDefaultFrameDuration.get<std::micro>();
+	controls[&controls::FrameDurationLimits] =
+		ControlInfo(static_cast<int64_t>(fastest.get<std::micro>()),
+			    static_cast<int64_t>(200000), defaultDuration);
 
 	if (lenses_.empty()) {
 		controlInfo_ = ControlInfoMap(std::move(controls), controls::controls);
@@ -1079,6 +1236,17 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 
 	FrameInfo &info = it->second;
 
+	/* A frame that keeps the parameters in force queues none of its own */
+	if (!bytesused && !frontEndBytesused) {
+		if (info.params)
+			availableParams_.push_back(info.params);
+		availableFrontParams_.push_back(info.frontParams);
+		info.params = nullptr;
+		info.frontParams = nullptr;
+		queueImage(info);
+		return;
+	}
+
 	/* A raw stream has no back-end buffer to have filled. */
 	if (info.params)
 		info.params->_d()->metadata().planes()[0].bytesused = bytesused;
@@ -1110,6 +1278,12 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 	}
 	info.frontParams = nullptr;
 
+	queueImage(info);
+}
+
+/* Queue a frame's buffer to the node that writes it, which starts its run */
+void ExynosBECoreCameraData::queueImage(FrameInfo &info)
+{
 	FrameBuffer *image = info.image;
 	if (warping_) {
 		if (availableWarp_.empty()) {
@@ -1124,7 +1298,7 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 		info.warpInput = image;
 	}
 
-	ret = activeDevice()->queueBuffer(image);
+	int ret = activeDevice()->queueBuffer(image);
 	if (ret) {
 		LOG(ExynosBECore, Error)
 			<< "Cannot queue the capture buffer: " << ret;
@@ -1682,6 +1856,9 @@ int PipelineHandlerExynosBECore::configureLens(ExynosBECoreCameraData *data,
 	if (ret)
 		return ret;
 
+	data->mode_ = data->modeFor(cfg.size);
+	data->configuredFor_ = data->owner_->minDuration_;
+
 	V4L2SubdeviceFormat sensorFormat = {};
 	sensorFormat.code = data->sensorCode();
 	sensorFormat.size = data->sensorSize();
@@ -1740,7 +1917,8 @@ int PipelineHandlerExynosBECore::configureLens(ExynosBECoreCameraData *data,
 	 */
 	data->warping_ = false;
 	if (data->gdc_ && data->distortion_ && !data->rawActive_ &&
-	    cfg.size.width * cfg.size.height <= kWarpMaxPixels &&
+	    cfg.size.width * cfg.size.height <=
+		    kWarpPixelRate * data->frameDuration().get<std::ratio<1>>() &&
 	    data->gdc_->supports(cfg.pixelFormat, cfg.size)) {
 		StreamConfiguration input = cfg;
 		input.stride = outputFormat.planes[0].bpl;
@@ -1765,6 +1943,9 @@ int PipelineHandlerExynosBECore::configureLens(ExynosBECoreCameraData *data,
 
 		ipaConfig.raw = data->rawActive_;
 		ipaConfig.mirrored = !!(data->transform_ & Transform::HFlip);
+		ipaConfig.minFrameDuration = data->frameDuration().get<std::micro>();
+		ipaConfig.maxFrameDuration =
+			std::max(data->frameDuration(), data->owner_->maxDuration_).get<std::micro>();
 		data->controlsStale_ = true;
 
 		/*
@@ -1855,7 +2036,9 @@ int PipelineHandlerExynosBECore::configureLens(ExynosBECoreCameraData *data,
 
 	LOG(ExynosBECore, Info)
 		<< "Configured the " << (data->rawActive_ ? "raw" : "processed")
-		<< " path at " << cfg.toString() << " from " << data->sensor_->id();
+		<< " path at " << cfg.toString() << " from " << data->sensor_->id()
+		<< " in its " << data->mode_->size << " mode, "
+		<< utils::Duration(1.0s) / data->frameDuration() << " fps";
 
 	return 0;
 }
@@ -1930,22 +2113,28 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 	if (otherCameraRunning(camera))
 		return -EBUSY;
 
-	if (controls && !owner->lenses_.empty())
-		owner->keepControls(*controls);
+	if (controls) {
+		if (!owner->lenses_.empty())
+			owner->keepControls(*controls);
+		owner->setFrameLimits(*controls);
+	}
 
-	/* A crop to start at may call for another lens than configure() chose */
+	/*
+	 * A crop to start at may call for another lens than configure() chose,
+	 * and a frame rate for another lens or another mode of its sensor.
+	 */
 	const auto crop = controls ? controls->get(controls::ScalerCrop) : std::nullopt;
-	if (crop && !owner->lenses_.empty()) {
+	if (crop && !owner->lenses_.empty())
 		owner->zoom_ = owner->alignCrop(*crop);
 
-		ExynosBECoreCameraData *lens = owner->lensFor(owner->zoom_);
-		if (lens != owner->active_) {
-			int ret = configureLens(lens, owner->activeStream()->configuration());
-			if (ret)
-				return ret;
+	const StreamConfiguration &cfg = owner->activeStream()->configuration();
+	ExynosBECoreCameraData *lens = owner->lensFor(owner->zoom_);
+	if (controls && (lens != owner->active_ || lens->configuredFor_ != owner->minDuration_)) {
+		int ret = configureLens(lens, cfg);
+		if (ret)
+			return ret;
 
-			owner->active_ = lens;
-		}
+		owner->active_ = lens;
 	}
 
 	int ret = startLens(owner->active_);
@@ -1963,6 +2152,10 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 	unsigned int count = data->activeStream()->configuration().bufferCount;
 	int ret;
 
+	/* The back end clocks itself to finish each frame before the next */
+	if (!data->rawActive_ && dev->setFrameDuration(data->frameDuration()))
+		LOG(ExynosBECore, Debug) << "The back end takes no frame rate";
+
 	if (data->warping_) {
 		/* One frame in each buffer the application has, and two at the GDC */
 		data->warpBuffers_.clear();
@@ -1977,7 +2170,7 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 		ret = data->gdc_->start();
 		if (ret) {
 			stopWarp(data);
-		dev->releaseBuffers();
+			dev->releaseBuffers();
 			return ret;
 		}
 
@@ -2011,7 +2204,7 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 		ret = data->allocateParamsBuffers(kMaxQueuedRequests);
 		if (ret) {
 			stopWarp(data);
-		dev->releaseBuffers();
+			dev->releaseBuffers();
 			return ret;
 		}
 
@@ -2019,7 +2212,7 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 		if (ret) {
 			data->freeParamsBuffers();
 			stopWarp(data);
-		dev->releaseBuffers();
+			dev->releaseBuffers();
 			return ret;
 		}
 
@@ -2028,7 +2221,7 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 			data->freeStatsBuffers();
 			data->freeParamsBuffers();
 			stopWarp(data);
-		dev->releaseBuffers();
+			dev->releaseBuffers();
 			return ret;
 		}
 
@@ -2052,7 +2245,7 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 			data->freeStatsBuffers();
 			data->freeParamsBuffers();
 			stopWarp(data);
-		dev->releaseBuffers();
+			dev->releaseBuffers();
 			return ret;
 		}
 
@@ -2193,8 +2386,13 @@ void PipelineHandlerExynosBECore::processWaiting(ExynosBECoreCameraData *owner)
 		const auto crop = request->controls().get(controls::ScalerCrop);
 		const Rectangle zoom = crop ? owner->alignCrop(*crop) : owner->zoom_;
 
+		owner->setFrameLimits(request->controls());
+
+		/* Another lens, or another mode of this one's sensor */
 		ExynosBECoreCameraData *lens = owner->lensFor(zoom);
-		if (lens != owner->active_) {
+		if (lens != owner->active_ ||
+		    (lens->configuredFor_ != owner->minDuration_ &&
+		     lens->modeFor(owner->activeStream()->configuration().size) != lens->mode_)) {
 			owner->switchTo_ = lens;
 			if (owner->active_->frames_.empty())
 				switchLens(owner);

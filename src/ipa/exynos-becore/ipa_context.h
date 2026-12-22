@@ -44,6 +44,11 @@ struct IPASessionConfiguration {
 		int32_t minGainCode;
 		int32_t maxGainCode;
 		int32_t defGainCode;
+		/* The image's lines, and how many of a frame's cannot be exposed */
+		int32_t height;
+		int32_t exposureMargin;
+		int32_t minFrameLength;
+		int32_t maxFrameLength;
 	} sensor;
 
 	/*
@@ -128,6 +133,9 @@ struct IPAActiveState {
 	struct {
 		int32_t exposure;
 		int32_t gainCode;
+		/* How long a frame may be, in lines: what was asked, in the mode */
+		int32_t minFrameLength;
+		int32_t maxFrameLength;
 		double luma;
 		/*
 		 * How much more exposure the shadows wanted than the frame got,
