@@ -895,7 +895,8 @@ utils::Duration ExynosBECoreCameraData::minFrameDuration() const
  * Above it, of those fast enough the one that keeps the most width, and of
  * those as wide the one closest to the stream's shape: rows the crop drops cost
  * a frame as much as those it keeps. When none is fast enough, the fastest, if
- * any is faster than the default.
+ * any is faster than the default. None is narrower than the stream: a rate is
+ * not worth a picture scaled up.
  */
 const ExynosBECoreCameraData::SensorMode *
 ExynosBECoreCameraData::modeFor(const Size &size) const
@@ -913,7 +914,7 @@ ExynosBECoreCameraData::modeFor(const Size &size) const
 
 	const SensorMode *best = nullptr;
 	for (const SensorMode &mode : modes_) {
-		if (mode.minFrameDuration > limit)
+		if (mode.minFrameDuration > limit || mode.size.width < size.width)
 			continue;
 		if (!best || mode.size.width > best->size.width ||
 		    (mode.size.width == best->size.width && mismatch(mode) < mismatch(*best)))
@@ -924,7 +925,8 @@ ExynosBECoreCameraData::modeFor(const Size &size) const
 
 	best = defaultMode_;
 	for (const SensorMode &mode : modes_)
-		if (mode.minFrameDuration * kFrameDurationMargin < best->minFrameDuration)
+		if (mode.size.width >= size.width &&
+		    mode.minFrameDuration * kFrameDurationMargin < best->minFrameDuration)
 			best = &mode;
 
 	return best;
