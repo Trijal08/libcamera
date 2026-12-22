@@ -36,6 +36,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <deque>
 #include <iterator>
@@ -69,6 +70,7 @@
 #include "libcamera/internal/camera_manager.h"
 #include "libcamera/internal/camera_lens.h"
 #include "libcamera/internal/camera_sensor.h"
+#include "libcamera/internal/converter/converter_exynos_gdc.h"
 #include "libcamera/internal/delayed_controls.h"
 #include "libcamera/internal/device_enumerator.h"
 #include "libcamera/internal/framebuffer.h"
@@ -103,6 +105,13 @@ namespace {
  * resource sets this -- mali-c55, rkisp1 and simple all do.
  */
 static constexpr unsigned int kMaxQueuedRequests = 8;
+
+/*
+ * The largest frame the GDC corrects. It warps about 370 million pixels a
+ * second at its idle clock: a 4K frame in some 22 ms, which keeps up with
+ * the back end at 30 fps but not much further.
+ */
+static constexpr unsigned int kWarpMaxPixels = 3840 * 2160;
 
 /* How far inside a narrower lens's view a crop must be to move to it: 1/32 */
 static constexpr int kLensMargin = 32;
@@ -192,6 +201,9 @@ public:
 	int allocateStatsBuffers(unsigned int count);
 	void freeStatsBuffers();
 	void imageBufferReady(FrameBuffer *buffer);
+	void warpInputReady(FrameBuffer *buffer);
+	void warpOutputReady(FrameBuffer *buffer);
+	void warpBufferReleased(FrameBuffer *buffer);
 	void paramsBufferReady(FrameBuffer *buffer);
 	void frontParamsBufferReady(FrameBuffer *buffer)
 	{
@@ -286,6 +298,13 @@ public:
 		FrameBuffer *params;
 		FrameBuffer *frontParams;
 		FrameBuffer *image;
+		/*
+		 * Where the back end writes it while the GDC corrects this lens,
+		 * the part of the array it covers, and when it was taken
+		 */
+		FrameBuffer *warpInput = nullptr;
+		Rectangle crop = {};
+		uint64_t timestamp = 0;
 		/* Its picture is back from the driver. */
 		bool imageDone = false;
 		/* Its statistics went to the IPA and an answer is coming. */
@@ -318,6 +337,25 @@ public:
 	static constexpr unsigned int kStatsTimestampsTracked = 8;
 
 	void completeFrame(std::map<unsigned int, FrameInfo>::iterator it);
+	void imageArrived(std::map<unsigned int, FrameInfo>::iterator it,
+			  uint64_t timestamp);
+	void cancelFrame(Request *request);
+
+	/*
+	 * The lens's distortion, as k1, k2, p1, p2 and k3 about centre_, and
+	 * the GDC that corrects it. While it does, the back end writes into
+	 * warpBuffers_ and the GDC into the application's buffers.
+	 */
+	std::optional<std::array<double, 5>> distortion_;
+	ConverterExynosGDC *gdc_ = nullptr;
+	bool warping_ = false;
+	std::vector<std::unique_ptr<FrameBuffer>> warpBuffers_;
+	std::vector<FrameBuffer *> availableWarp_;
+	ConverterExynosGDC::Lens warpLens() const
+	{
+		return { focalLength_, { centre_[0], centre_[1] }, *distortion_,
+			 sensor_->resolution() };
+	}
 
 	/*
 	 * A camera can be read through several sensors that look the same way,
@@ -451,11 +489,16 @@ private:
 			  const StreamConfiguration &cfg);
 	int startLens(ExynosBECoreCameraData *lens);
 	void stopLens(ExynosBECoreCameraData *lens);
+	void stopWarp(ExynosBECoreCameraData *lens);
 	int queueFrame(ExynosBECoreCameraData *lens, Request *request);
 	void processWaiting(ExynosBECoreCameraData *camera);
 	void groupLenses(std::vector<std::unique_ptr<ExynosBECoreCameraData>> &cameras);
 
 	Camera *activeCamera_ = nullptr;
+
+	/* The GDC, and the lens it is correcting */
+	std::unique_ptr<ConverterExynosGDC> gdc_;
+	ExynosBECoreCameraData *warpLens_ = nullptr;
 };
 
 /* -----------------------------------------------------------------------------
@@ -1067,10 +1110,29 @@ void ExynosBECoreCameraData::paramsComputed(unsigned int frame,
 	}
 	info.frontParams = nullptr;
 
-	ret = activeDevice()->queueBuffer(info.image);
-	if (ret)
+	FrameBuffer *image = info.image;
+	if (warping_) {
+		if (availableWarp_.empty()) {
+			LOG(ExynosBECore, Error)
+				<< "No buffer is free for the GDC's input";
+			cancelFrame(info.request);
+			return;
+		}
+
+		image = availableWarp_.back();
+		availableWarp_.pop_back();
+		info.warpInput = image;
+	}
+
+	ret = activeDevice()->queueBuffer(image);
+	if (ret) {
 		LOG(ExynosBECore, Error)
 			<< "Cannot queue the capture buffer: " << ret;
+		if (warping_) {
+			info.warpInput = nullptr;
+			availableWarp_.push_back(image);
+		}
+	}
 }
 
 void ExynosBECoreCameraData::paramsBufferReady(FrameBuffer *buffer)
@@ -1195,6 +1257,13 @@ void ExynosBECoreCameraData::setSensorControls(const ControlList &controls,
 void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 {
 	PipelineHandler *pipe = Camera::Private::pipe();
+
+	/* While the GDC corrects this lens, every buffer here is its input */
+	if (warping_) {
+		warpInputReady(buffer);
+		return;
+	}
+
 	Request *request = buffer->request();
 
 	/* A cancelled buffer takes the whole request with it. */
@@ -1223,66 +1292,7 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 		if (it->second.request != request)
 			continue;
 
-		/*
-		 * How far this node's numbering runs ahead of the requests,
-		 * and therefore how to attribute a statistics buffer.  Both
-		 * buffers of one frame carry the frame's end timestamp, which
-		 * is what pairs them; the statistics half was recorded when it
-		 * arrived, which is always before this.
-		 *
-		 * Re-measured every frame rather than learned once, so a
-		 * dropped frame costs one frame of attribution instead of
-		 * corrupting it from there on.
-		 *
-		 * What the sensor was doing for this frame is no longer
-		 * reported here.  It has to be said beside the analogue gain,
-		 * in one list, and the gain can only come from the IPA -- it
-		 * is the IPA that holds the sensor's gain law.  Reporting the
-		 * exposure from here meant looking DelayedControls up with
-		 * this buffer's sequence, and libcamera has already subtracted
-		 * this node's anchor from that, so it was two frames stale --
-		 * measured, and stale exactly while the exposure was moving.
-		 */
-		auto stats = statsFrameByTimestamp_.find(buffer->metadata().timestamp);
-		if (stats != statsFrameByTimestamp_.end()) {
-			statsFrameOffset_ =
-				static_cast<int>(stats->second) -
-				static_cast<int>(it->first);
-			statsFrameByTimestamp_.erase(stats);
-		} else if (!statsFrameOffset_) {
-			/*
-			 * This half arrived first, so it is the one that has
-			 * to be remembered: on the raw path it always does,
-			 * and a distance measured only from here is never
-			 * measured at all there.
-			 */
-			imageFrameByTimestamp_[buffer->metadata().timestamp] =
-				it->first;
-			while (imageFrameByTimestamp_.size() > kStatsTimestampsTracked)
-				imageFrameByTimestamp_.erase(imageFrameByTimestamp_.begin());
-		}
-
-		it->second.imageDone = true;
-
-		/*
-		 * Nothing should still be held at this point: paramsComputed()
-		 * nulls both as it hands them on, and it has run by now because
-		 * it is what queued this image buffer.  completeFrame() returns
-		 * them rather than dropping them, and says so, which keeps that
-		 * an assertion instead of a slow leak.
-		 *
-		 * The frame finishes here only if its metadata is already
-		 * complete.  Otherwise it is held and completeFrame() is called
-		 * from metadataReady() instead -- which is the ordinary case on
-		 * the raw path, where this buffer beats its own statistics by a
-		 * few hundred microseconds.  Before the distance between the
-		 * two nodes has been measured nothing can be attributed at all,
-		 * so a frame is never held on that account.
-		 */
-		if (statsFrameOffset_ && !it->second.statsDone)
-			return;
-
-		completeFrame(it);
+		imageArrived(it, buffer->metadata().timestamp);
 		return;
 	}
 
@@ -1292,6 +1302,158 @@ void ExynosBECoreCameraData::imageBufferReady(FrameBuffer *buffer)
 
 	pipe->completeBuffer(request, buffer);
 	pipe->completeRequest(request);
+}
+
+/*
+ * A frame's picture is in: from the back end, or from the GDC after it.
+ */
+void ExynosBECoreCameraData::imageArrived(std::map<unsigned int, FrameInfo>::iterator it,
+					  uint64_t timestamp)
+{
+	/*
+	 * How far this node's numbering runs ahead of the requests,
+	 * and therefore how to attribute a statistics buffer.  Both
+	 * buffers of one frame carry the frame's end timestamp, which
+	 * is what pairs them; the statistics half was recorded when it
+	 * arrived, which is always before this.
+	 *
+	 * Re-measured every frame rather than learned once, so a
+	 * dropped frame costs one frame of attribution instead of
+	 * corrupting it from there on.
+	 *
+	 * What the sensor was doing for this frame is no longer
+	 * reported here.  It has to be said beside the analogue gain,
+	 * in one list, and the gain can only come from the IPA -- it
+	 * is the IPA that holds the sensor's gain law.  Reporting the
+	 * exposure from here meant looking DelayedControls up with
+	 * this buffer's sequence, and libcamera has already subtracted
+	 * this node's anchor from that, so it was two frames stale --
+	 * measured, and stale exactly while the exposure was moving.
+	 */
+	auto stats = statsFrameByTimestamp_.find(timestamp);
+	if (stats != statsFrameByTimestamp_.end()) {
+		statsFrameOffset_ =
+			static_cast<int>(stats->second) -
+			static_cast<int>(it->first);
+		statsFrameByTimestamp_.erase(stats);
+	} else if (!statsFrameOffset_) {
+		/*
+		 * This half arrived first, so it is the one that has
+		 * to be remembered: on the raw path it always does,
+		 * and a distance measured only from here is never
+		 * measured at all there.
+		 */
+		imageFrameByTimestamp_[timestamp] =
+			it->first;
+		while (imageFrameByTimestamp_.size() > kStatsTimestampsTracked)
+			imageFrameByTimestamp_.erase(imageFrameByTimestamp_.begin());
+	}
+
+	it->second.imageDone = true;
+
+	/*
+	 * Nothing should still be held at this point: paramsComputed()
+	 * nulls both as it hands them on, and it has run by now because
+	 * it is what queued this image buffer.  completeFrame() returns
+	 * them rather than dropping them, and says so, which keeps that
+	 * an assertion instead of a slow leak.
+	 *
+	 * The frame finishes here only if its metadata is already
+	 * complete.  Otherwise it is held and completeFrame() is called
+	 * from metadataReady() instead -- which is the ordinary case on
+	 * the raw path, where this buffer beats its own statistics by a
+	 * few hundred microseconds.  Before the distance between the
+	 * two nodes has been measured nothing can be attributed at all,
+	 * so a frame is never held on that account.
+	 */
+	if (statsFrameOffset_ && !it->second.statsDone)
+		return;
+
+	completeFrame(it);
+}
+
+/* A cancelled frame takes the whole request with it */
+void ExynosBECoreCameraData::cancelFrame(Request *request)
+{
+	PipelineHandler *pipe = Camera::Private::pipe();
+
+	releaseFrame(request);
+
+	for (const auto &[stream, b] : request->buffers()) {
+		b->_d()->cancel();
+		pipe->completeBuffer(request, b);
+	}
+
+	pipe->completeRequest(request);
+}
+
+/*
+ * A frame from the back end, for the GDC to correct into the application's
+ * buffer: over the part of the array the frame was asked to cover.
+ */
+void ExynosBECoreCameraData::warpInputReady(FrameBuffer *buffer)
+{
+	auto it = std::find_if(frames_.begin(), frames_.end(),
+			       [&](const auto &frame) {
+				       return frame.second.warpInput == buffer;
+			       });
+	if (it == frames_.end()) {
+		availableWarp_.push_back(buffer);
+		return;
+	}
+
+	Request *request = it->second.request;
+
+	if (buffer->metadata().status == FrameMetadata::FrameCancelled) {
+		it->second.warpInput = nullptr;
+		availableWarp_.push_back(buffer);
+		cancelFrame(request);
+		return;
+	}
+
+	it->second.timestamp = buffer->metadata().timestamp;
+	request->_d()->metadata().set(controls::SensorTimestamp,
+				it->second.timestamp);
+
+	int ret = gdc_->setWarp(warpLens(), it->second.crop, transform_);
+	if (!ret)
+		ret = gdc_->queueBuffers(buffer, it->second.image);
+	if (ret) {
+		LOG(ExynosBECore, Error)
+			<< "Cannot correct frame " << it->first << ": " << ret;
+		it->second.warpInput = nullptr;
+		availableWarp_.push_back(buffer);
+		cancelFrame(request);
+	}
+}
+
+/* A corrected frame, in the application's buffer */
+void ExynosBECoreCameraData::warpOutputReady(FrameBuffer *buffer)
+{
+	auto it = std::find_if(frames_.begin(), frames_.end(),
+			       [&](const auto &frame) {
+				       return frame.second.image == buffer;
+			       });
+	if (it == frames_.end())
+		return;
+
+	if (buffer->metadata().status == FrameMetadata::FrameCancelled) {
+		cancelFrame(it->second.request);
+		return;
+	}
+
+	imageArrived(it, it->second.timestamp);
+}
+
+/* The GDC has read a frame, and its buffer can take another */
+void ExynosBECoreCameraData::warpBufferReleased(FrameBuffer *buffer)
+{
+	for (auto &[frame, info] : frames_) {
+		if (info.warpInput == buffer)
+			info.warpInput = nullptr;
+	}
+
+	availableWarp_.push_back(buffer);
 }
 
 /* -----------------------------------------------------------------------------
@@ -1571,6 +1733,33 @@ int PipelineHandlerExynosBECore::configureLens(ExynosBECoreCameraData *data,
 		return -EINVAL;
 	}
 
+	/*
+	 * A lens with distortion is corrected on the GDC when it can keep up:
+	 * the back end writes the frame into a buffer of the pipeline's own,
+	 * and the GDC warps it into the application's.
+	 */
+	data->warping_ = false;
+	if (data->gdc_ && data->distortion_ && !data->rawActive_ &&
+	    cfg.size.width * cfg.size.height <= kWarpMaxPixels &&
+	    data->gdc_->supports(cfg.pixelFormat, cfg.size)) {
+		StreamConfiguration input = cfg;
+		input.stride = outputFormat.planes[0].bpl;
+		input.frameSize = 0;
+
+		ret = data->gdc_->configure(input, cfg);
+		if (ret)
+			LOG(ExynosBECore, Warning)
+				<< "Cannot set the GDC up, leaving "
+				<< data->sensor_->id() << " uncorrected: " << ret;
+		else
+			data->warping_ = true;
+	}
+
+	if (data->warping_)
+		LOG(ExynosBECore, Info)
+			<< "Correcting the distortion of " << data->sensor_->id()
+			<< " on the GDC";
+
 	{
 		ipa::exynos_becore::IPAConfigInfo ipaConfig{};
 
@@ -1772,10 +1961,32 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 {
 	V4L2VideoDevice *dev = data->activeDevice();
 	unsigned int count = data->activeStream()->configuration().bufferCount;
+	int ret;
 
-	int ret = dev->importBuffers(count);
-	if (ret)
-		return ret;
+	if (data->warping_) {
+		/* One frame in each buffer the application has, and two at the GDC */
+		data->warpBuffers_.clear();
+		data->availableWarp_.clear();
+		ret = dev->allocateBuffers(count + 2, &data->warpBuffers_);
+		if (ret < 0)
+			return ret;
+
+		for (const std::unique_ptr<FrameBuffer> &buffer : data->warpBuffers_)
+			data->availableWarp_.push_back(buffer.get());
+
+		ret = data->gdc_->start();
+		if (ret) {
+			stopWarp(data);
+		dev->releaseBuffers();
+			return ret;
+		}
+
+		warpLens_ = data;
+	} else {
+		ret = dev->importBuffers(count);
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * The front end runs for **both** paths, and only the back end's own
@@ -1799,14 +2010,16 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 		 */
 		ret = data->allocateParamsBuffers(kMaxQueuedRequests);
 		if (ret) {
-			dev->releaseBuffers();
+			stopWarp(data);
+		dev->releaseBuffers();
 			return ret;
 		}
 
 		ret = data->allocateStatsBuffers(count);
 		if (ret) {
 			data->freeParamsBuffers();
-			dev->releaseBuffers();
+			stopWarp(data);
+		dev->releaseBuffers();
 			return ret;
 		}
 
@@ -1814,7 +2027,8 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 		if (ret) {
 			data->freeStatsBuffers();
 			data->freeParamsBuffers();
-			dev->releaseBuffers();
+			stopWarp(data);
+		dev->releaseBuffers();
 			return ret;
 		}
 
@@ -1837,7 +2051,8 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 			data->ipa_->stop();
 			data->freeStatsBuffers();
 			data->freeParamsBuffers();
-			dev->releaseBuffers();
+			stopWarp(data);
+		dev->releaseBuffers();
 			return ret;
 		}
 
@@ -1861,6 +2076,7 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 		data->ipa_->stop();
 		data->freeStatsBuffers();
 		data->freeParamsBuffers();
+		stopWarp(data);
 		dev->releaseBuffers();
 		return ret;
 	}
@@ -1889,6 +2105,7 @@ void PipelineHandlerExynosBECore::stopLens(ExynosBECoreCameraData *data)
 	V4L2VideoDevice *dev = data->activeDevice();
 
 	dev->streamOff();
+	stopWarp(data);
 
 	data->stats_->streamOff();
 	data->frontParams_->streamOff();
@@ -1936,6 +2153,18 @@ void PipelineHandlerExynosBECore::stopLens(ExynosBECoreCameraData *data)
 	}
 
 	dev->releaseBuffers();
+	data->availableWarp_.clear();
+	data->warpBuffers_.clear();
+}
+
+/* Stop the GDC, which hands back what it holds, cancelled */
+void PipelineHandlerExynosBECore::stopWarp(ExynosBECoreCameraData *data)
+{
+	if (warpLens_ != data)
+		return;
+
+	gdc_->stop();
+	warpLens_ = nullptr;
 }
 
 int PipelineHandlerExynosBECore::queueRequestDevice(Camera *camera,
@@ -2070,6 +2299,9 @@ int PipelineHandlerExynosBECore::queueFrame(ExynosBECoreCameraData *data,
 
 	unsigned int frame = data->frame_++;
 	data->frames_[frame] = { request, params, frontParams, buffer };
+	data->frames_[frame].crop = data->owner_->lenses_.empty()
+				  ? Rectangle(data->sensor_->resolution())
+				  : data->toSensor(data->owner_->zoom_);
 
 	/*
 	 * What the application asked for on this request, before anything
@@ -2229,6 +2461,19 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
 	if (!media)
 		return false;
 
+	/* The GDC corrects lens distortion where a lens describes it */
+	gdc_ = ConverterExynosGDC::create(enumerator);
+	if (gdc_) {
+		gdc_->inputBufferReady.connect(this, [this](FrameBuffer *buffer) {
+			if (warpLens_)
+				warpLens_->warpBufferReleased(buffer);
+		});
+		gdc_->outputBufferReady.connect(this, [this](FrameBuffer *buffer) {
+			if (warpLens_)
+				warpLens_->warpOutputReady(buffer);
+		});
+	}
+
 	std::vector<MediaEntity *> sensors =
 		media->locateEntities(MEDIA_ENT_F_CAM_SENSOR);
 	if (sensors.empty()) {
@@ -2264,6 +2509,7 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
 			continue;
 		}
 
+		data->gdc_ = gdc_.get();
 		cameras.push_back(std::move(data));
 	}
 
@@ -2293,6 +2539,7 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
  *               centre: [ <x>, <y> ]
  *               sensitivity: <against the widest>	# optional, 1.0
  *               primary: true			# optional, one lens
+ *               distortion: [ <k1>, <k2>, <p1>, <p2>, <k3> ]	# optional
  *             - ...
  *
  * where a lens's centre is the pixel its line of sight -- the direction the
@@ -2302,7 +2549,9 @@ bool PipelineHandlerExynosBECore::match(DeviceEnumerator *enumerator)
  * sensitivity is how bright it records a scene at one exposure against the
  * widest, which a lens taking over scales the exposure it starts at by. The
  * primary lens's view is ScalerCrop's default, which is what an application
- * calls no zoom; the widest's is, if none is named. The widest lens becomes
+ * calls no zoom; the widest's is, if none is named. A lens's distortion is
+ * the OpenCV model's coefficients, in its focal length about its centre, and
+ * the GDC corrects frames taken through it where there is one. The widest lens becomes
  * the camera, under its own id, and the others are no longer cameras
  * of their own.
  */
@@ -2344,6 +2593,17 @@ void PipelineHandlerExynosBECore::groupLenses(
 			(*it)->centre_[0] = (*centre)[0];
 			(*it)->centre_[1] = (*centre)[1];
 			(*it)->sensitivity_ = entry["sensitivity"].get<double>(1.0);
+
+			const auto distortion = entry["distortion"].get<std::vector<double>>();
+			if (distortion && !distortion->empty() && distortion->size() <= 5) {
+				std::array<double, 5> k{};
+				std::copy(distortion->begin(), distortion->end(), k.begin());
+				(*it)->distortion_ = k;
+			} else if (entry["distortion"]) {
+				LOG(ExynosBECore, Error)
+					<< "Lens " << *id << " has a distortion of "
+					   "other than one to five coefficients";
+			}
 			if (entry["primary"].get<bool>(false))
 				primary = it->get();
 			position = std::min<std::size_t>(position, it - cameras.begin());
