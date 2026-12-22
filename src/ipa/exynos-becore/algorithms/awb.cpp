@@ -79,6 +79,8 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
 	priorWeight_ = tuningData["priorWeight"].get<double>(priorWeight_);
 	minUsableFraction_ =
 		tuningData["minUsableFraction"].get<double>(minUsableFraction_);
+	maxDarkFraction_ =
+		tuningData["maxDarkFraction"].get<double>(maxDarkFraction_);
 	minZones_ = tuningData["minZones"].get<uint32_t>(minZones_);
 
 	if (deltaLimit_ <= 0.0) {
@@ -408,6 +410,15 @@ double Awb::colourError(const std::vector<Chromaticity> &zones, double cct) cons
 }
 
 /*
+ * Whether some illuminant on the locus brings a region near enough to neutral
+ * for it to choose between them.  The one nearest it stands for them all.
+ */
+bool Awb::votes(const Chromaticity &zone) const
+{
+	return colourError({ zone }, project(zone.rg, zone.bg)) < deltaLimit_;
+}
+
+/*
  * How likely `cct` is at brightness `bv`, interpolated between the two
  * brightnesses either side of it and held flat past the ends.  A brightness
  * outside the table is not extrapolated: past the ends there is no table to
@@ -611,6 +622,7 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 
 	const exynos_ispfe_stats_awb &awb = stats->awb;
 	std::vector<Chromaticity> zones;
+	unsigned int voting = 0;
 	double sums[4] = {};
 
 	zones.reserve(awb.header.rows * awb.header.columns);
@@ -630,15 +642,20 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 			 * A region that kept only a minority of its cell is
 			 * still a mean, but of whatever survived a clipped
 			 * highlight or a black shadow -- so it is thrown away
-			 * here rather than trusted equally.  This is the only
-			 * gate; everything else is left to the error being
-			 * saturating.
+			 * here rather than trusted equally.
+			 *
+			 * Dark samples say more than that.  The threshold is
+			 * black, so a region that dropped more than a few of
+			 * them is one the noise reaches across: what it kept is
+			 * the upper half of the noise, which is the same in
+			 * every colour and would read as a light of its own.
 			 */
 			unsigned int counted = region.usable_count +
 					       region.dark_count +
 					       region.saturated_count;
-			if (counted && region.usable_count <
-					       minUsableFraction_ * counted)
+			if (counted &&
+			    (region.usable_count < minUsableFraction_ * counted ||
+			     region.dark_count > maxDarkFraction_ * counted))
 				continue;
 
 			double channels[4];
@@ -654,6 +671,8 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 				sums[c] += channels[c];
 
 			zones.push_back({ channels[0] / g, channels[3] / g });
+			if (votes(zones.back()))
+				voting++;
 		}
 	}
 
@@ -662,11 +681,15 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	 * so the last estimate stands.  It is a better answer than one made
 	 * from a handful of regions, and unlike a fallback illuminant it does
 	 * not put a step in the picture every time a frame is marginal.
+	 *
+	 * Only regions that vote count.  With none, every candidate scores the
+	 * same and the prior alone would choose, whatever the light is.
 	 */
-	if (zones.size() < minZones_) {
+	if (voting < minZones_) {
 		LOG(ExynosBECoreAwb, Debug)
-			<< "Holding the white balance: " << zones.size()
-			<< " usable regions, " << minZones_ << " wanted";
+			<< "Holding the white balance: " << voting << " of "
+			<< zones.size() << " usable regions vote, "
+			<< minZones_ << " wanted";
 		return;
 	}
 

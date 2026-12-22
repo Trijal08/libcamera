@@ -74,6 +74,7 @@ private:
 	Chromaticity chromaticityFor(double cct) const;
 	double temperatureOf(const WhiteBalanceGains &gains) const;
 	WhiteBalanceGains gainsFor(double cct) const;
+	bool votes(const Chromaticity &zone) const;
 	double colourError(const std::vector<Chromaticity> &zones, double cct) const;
 	double priorAt(double bv, double cct) const;
 	double search(const std::vector<Chromaticity> &zones, double bv) const;
@@ -90,6 +91,7 @@ private:
 	double deltaLimit_ = 0.2;
 	double priorWeight_ = 1.0;
 	double minUsableFraction_ = 0.5;
+	double maxDarkFraction_ = 0.1;
 	unsigned int minZones_ = 8;
 };
 

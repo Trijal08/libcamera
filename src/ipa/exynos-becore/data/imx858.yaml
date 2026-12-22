@@ -155,11 +155,13 @@ algorithms:
   # this it contributes the same constant to all of them and chooses
   # between none -- which is what lets a frame of mostly sky be
   # metered at all.  `minUsableFraction` drops a region whose cell
-  # was mostly clipped or mostly black, the only other gate.
+  # was mostly clipped or mostly black, and `maxDarkFraction` one the
+  # noise around black reaches into, whose colour is the noise's.
   - Awb:
       damping: 0.5
       deltaLimit: 0.2
       minUsableFraction: 0.5
+      maxDarkFraction: 0.1
       locus:
         - cct: 1500
           chromaticity: [ 1.679946, 0.048343 ]
