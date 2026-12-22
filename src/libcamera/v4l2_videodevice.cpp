@@ -8,6 +8,8 @@
 #include "libcamera/internal/v4l2_videodevice.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cmath>
 #include <array>
 #include <fcntl.h>
 #include <sstream>
@@ -1305,6 +1307,26 @@ int V4L2VideoDevice::setSelection(unsigned int target, Rectangle *rect)
 	rect->height = sel.r.height;
 
 	return 0;
+}
+
+/**
+ * \brief Set the time per frame
+ * \param[in] duration The shortest time between two frames
+ *
+ * \return 0 on success or a negative error code otherwise
+ */
+int V4L2VideoDevice::setFrameDuration(utils::Duration duration)
+{
+	struct v4l2_streamparm parm = {};
+
+	parm.type = bufferType_;
+	v4l2_fract &interval = V4L2_TYPE_IS_OUTPUT(bufferType_)
+				     ? parm.parm.output.timeperframe
+				     : parm.parm.capture.timeperframe;
+	interval.numerator = std::lround(duration.get<std::micro>());
+	interval.denominator = 1000000;
+
+	return ioctl(VIDIOC_S_PARM, &parm);
 }
 
 int V4L2VideoDevice::requestBuffers(unsigned int count,

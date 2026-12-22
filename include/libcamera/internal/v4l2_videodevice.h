@@ -211,6 +211,8 @@ public:
 	int getSelection(unsigned int target, Rectangle *rect);
 	int setSelection(unsigned int target, Rectangle *rect);
 
+	int setFrameDuration(utils::Duration duration);
+
 	int allocateBuffers(unsigned int count,
 			    std::vector<std::unique_ptr<FrameBuffer>> *buffers);
 	int exportBuffers(unsigned int count,
