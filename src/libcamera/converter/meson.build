@@ -3,5 +3,6 @@
 libcamera_internal_sources += files([
         'converter_dw100.cpp',
         'converter_dw100_vertexmap.cpp',
+        'converter_exynos_gdc.cpp',
         'converter_v4l2_m2m.cpp'
 ])
