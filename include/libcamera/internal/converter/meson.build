@@ -3,5 +3,6 @@
 libcamera_internal_headers += files([
     'converter_dw100.h',
     'converter_dw100_vertexmap.h',
+    'converter_exynos_gdc.h',
     'converter_v4l2_m2m.h',
 ])
