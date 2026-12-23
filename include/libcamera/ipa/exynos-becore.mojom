@@ -22,6 +22,12 @@ struct IPAConfigInfo {
 	bool raw;
 
 	/*
+	 * Whether the back end can crop this stream's frames, which it cannot
+	 * where it puts a picture together from two halves.
+	 */
+	bool zoom;
+
+	/*
 	 * The back end's own geometry, which one of the tuning trees is keyed
 	 * on: the crop the chain is taken from, read back from the driver
 	 * rather than derived here, and the chain itself. Their ratio is the

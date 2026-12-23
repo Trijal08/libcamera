@@ -123,6 +123,8 @@ static constexpr double kFrameDurationMargin = 1.02;
 /* How far inside a narrower lens's view a crop must be to move to it: 1/32 */
 static constexpr int kLensMargin = 32;
 
+/* The largest picture the back end makes in one go: wider ones it makes in halves */
+constexpr Size kWholePictureSize{ 4160, 3120 };
 /* The processed path's default raster; see generateConfiguration(). */
 constexpr Size kDefaultOutputSize{ 4000, 3000 };
 /* The largest default for a viewfinder or a recording; see generateConfiguration(). */
@@ -243,7 +245,18 @@ public:
 	};
 	int probeModes();
 	const SensorMode *modeFor(const Size &size) const;
+	Size largestMode() const;
+	Size largestStream() const;
+	/* Whether its sensor has a mode for the owner's stream */
+	bool fillsStream() const
+	{
+		return owner_->streamSize_.width <=
+		       std::max(kWholePictureSize.width, largestMode().width);
+	}
+	/* The back end crops only pictures it makes in one go */
+	bool canZoom() const { return mode_->size.width <= kWholePictureSize.width; }
 	utils::Duration minFrameDuration() const;
+	utils::Duration minFrameDuration(const Size &size) const;
 	/* The shortest frame of the stream configured */
 	utils::Duration frameDuration() const
 	{
@@ -259,6 +272,8 @@ public:
 	/* How long a frame may take, as the owner was last asked */
 	utils::Duration minDuration_ = kDefaultFrameDuration;
 	utils::Duration maxDuration_ = kDefaultFrameDuration;
+	/* The size of the stream the owner is configured for */
+	Size streamSize_;
 
 	/*
 	 * Which of the receiver's pads this camera arrives on and which one it
@@ -850,8 +865,7 @@ ExynosBECoreCameraData *ExynosBECoreCameraData::lensFor(const Rectangle &crop) c
 
 /*
  * What each of the sensor's modes can do, which only the sensor set to it says:
- * how short a frame can be is its line length and its smallest blanking. The
- * full readout is set last, for whatever describes the sensor next.
+ * how short a frame can be is its line length and its smallest blanking.
  */
 int ExynosBECoreCameraData::probeModes()
 {
@@ -892,7 +906,54 @@ utils::Duration ExynosBECoreCameraData::minFrameDuration() const
 }
 
 /*
+ * How short a frame can be at a stream size: that of the fastest of the modes
+ * modeFor() may take for it, or of the default one when none is as wide.
+ */
+utils::Duration ExynosBECoreCameraData::minFrameDuration(const Size &size) const
+{
+	utils::Duration shortest = 0s;
+
+	if (rawActive_ || size.width > kWholePictureSize.width)
+		return modeFor(size)->minFrameDuration;
+
+	for (const SensorMode &mode : modes_) {
+		if (mode.size.width < size.width ||
+		    mode.size.width > defaultMode_->size.width)
+			continue;
+		if (!shortest || mode.minFrameDuration < shortest)
+			shortest = mode.minFrameDuration;
+	}
+
+	return shortest ? shortest : defaultMode_->minFrameDuration;
+}
+
+/* The size of the widest mode */
+Size ExynosBECoreCameraData::largestMode() const
+{
+	return std::max_element(modes_.begin(), modes_.end(),
+				[](const SensorMode &a, const SensorMode &b) {
+					return a.size.width < b.size.width;
+				})->size;
+}
+
+/* The bounds of the processed streams that any of the camera's sensors fills */
+Size ExynosBECoreCameraData::largestStream() const
+{
+	Size largest = kWholePictureSize;
+
+	largest.expandTo(largestMode());
+	for (const ExynosBECoreCameraData *lens : lenses_)
+		largest.expandTo(lens->largestMode());
+
+	return largest;
+}
+
+/*
  * The mode for a stream of a size, at the frame rate the owner was asked for.
+ *
+ * A stream wider than what the back end makes in one go takes the narrowest mode
+ * that is as wide, and the rate that has. No other stream takes a mode wider
+ * than the default one, which shows as much and is read out faster.
  *
  * The default one, which reads the whole array, up to the rate cameras run at.
  * Above it, of those fast enough the one that keeps the most width, and of
@@ -906,6 +967,16 @@ ExynosBECoreCameraData::modeFor(const Size &size) const
 {
 	const utils::Duration limit = owner_->minDuration_ * kFrameDurationMargin;
 
+	if (!rawActive_ && size.width > kWholePictureSize.width) {
+		const SensorMode *wide = nullptr;
+		for (const SensorMode &mode : modes_)
+			if (mode.size.width >= size.width &&
+			    (!wide || mode.size.width < wide->size.width))
+				wide = &mode;
+
+		return wide ? wide : defaultMode_;
+	}
+
 	if (rawActive_ || (owner_->minDuration_ * kFrameDurationMargin >= kDefaultFrameDuration &&
 			   defaultMode_->minFrameDuration <= limit))
 		return defaultMode_;
@@ -917,7 +988,8 @@ ExynosBECoreCameraData::modeFor(const Size &size) const
 
 	const SensorMode *best = nullptr;
 	for (const SensorMode &mode : modes_) {
-		if (mode.minFrameDuration > limit || mode.size.width < size.width)
+		if (mode.minFrameDuration > limit || mode.size.width < size.width ||
+		    mode.size.width > defaultMode_->size.width)
 			continue;
 		if (!best || mode.size.width > best->size.width ||
 		    (mode.size.width == best->size.width && mismatch(mode) < mismatch(*best)))
@@ -929,6 +1001,7 @@ ExynosBECoreCameraData::modeFor(const Size &size) const
 	best = defaultMode_;
 	for (const SensorMode &mode : modes_)
 		if (mode.size.width >= size.width &&
+		    mode.size.width <= defaultMode_->size.width &&
 		    mode.minFrameDuration * kFrameDurationMargin < best->minFrameDuration)
 			best = &mode;
 
@@ -1026,6 +1099,14 @@ int ExynosBECoreCameraData::loadIPA()
 	}
 	defaultMode_ = mode_ = &*named;
 
+	/* What describes the sensor below describes the mode it is in */
+	V4L2SubdeviceFormat format = {};
+	format.code = sensorCode();
+	format.size = mode_->size;
+	ret = sensor_->setFormat(&format);
+	if (ret)
+		return ret;
+
 	IPACameraSensorInfo sensorInfo{};
 	ret = sensor_->sensorInfo(&sensorInfo);
 	if (ret)
@@ -1071,10 +1152,15 @@ void ExynosBECoreCameraData::updateControls()
 	for (const auto &control : ipaControls_)
 		controls[control.first] = control.second;
 
-	/* As fast as any of the camera's sensors, and as slow as is any use */
-	utils::Duration fastest = minFrameDuration();
+	/*
+	 * As fast as any of the camera's sensors that fill the stream makes it,
+	 * and as slow as is any use. Before a configuration names a stream size,
+	 * as fast as they get at all.
+	 */
+	utils::Duration fastest = minFrameDuration(streamSize_);
 	for (const ExynosBECoreCameraData *lens : lenses_)
-		fastest = std::min(fastest, lens->minFrameDuration());
+		if (lens->fillsStream())
+			fastest = std::min(fastest, lens->minFrameDuration(streamSize_));
 
 	const int64_t defaultDuration = kDefaultFrameDuration.get<std::micro>();
 	controls[&controls::FrameDurationLimits] =
@@ -1101,7 +1187,11 @@ void ExynosBECoreCameraData::updateControls()
 		smallest = lens->toCamera(crop->second.min().get<Rectangle>());
 	}
 
-	controls[&controls::ScalerCrop] = ControlInfo(smallest, field_, primary_->field_);
+	if (active_->canZoom())
+		controls[&controls::ScalerCrop] = ControlInfo(smallest, field_, primary_->field_);
+	else
+		controls[&controls::ScalerCrop] =
+			ControlInfo(active_->field_, active_->field_, active_->field_);
 
 	controlInfo_ = ControlInfoMap(std::move(controls), controls::controls);
 }
@@ -1732,6 +1822,19 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 		status = Adjusted;
 	}
 
+	/*
+	 * The node offers what the back end can make of the largest sensor
+	 * there may be, so what these sensors can fill is for here to say.
+	 */
+	if (!raw_) {
+		const Size largest = data_->largestStream();
+
+		if (cfg.size.width > largest.width || cfg.size.height > largest.height) {
+			cfg.size = largest.boundedToAspectRatio(cfg.size);
+			status = Adjusted;
+		}
+	}
+
 	if (cfg.bufferCount < 4) {
 		cfg.bufferCount = 4;
 		status = Adjusted;
@@ -1817,7 +1920,8 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
 	 * What the node says it takes, rather than the one size it happens to
 	 * be set to. The raw node really does offer one; the processed node
 	 * enumerates the scaler's range, and reporting it is what lets an
-	 * application pick a size instead of being handed one.
+	 * application pick a size instead of being handed one. As much of that
+	 * range as the camera's sensors fill, that is.
 	 */
 	V4L2VideoDevice *dev = raw ? data->raw_.get() : data->output_.get();
 	std::vector<SizeRange> ranges;
@@ -1831,6 +1935,14 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
 
 	if (ranges.empty())
 		ranges = { SizeRange{ size } };
+
+	if (!raw) {
+		const Size largest = data->largestStream();
+
+		for (SizeRange &range : ranges)
+			range.max.boundTo(largest.alignedDownTo(range.hStep,
+								range.vStep));
+	}
 
 	std::map<PixelFormat, std::vector<SizeRange>> formats{
 		{ pixelFormat, ranges },
@@ -1949,6 +2061,7 @@ int PipelineHandlerExynosBECore::configureLens(ExynosBECoreCameraData *data,
 		ipa::exynos_becore::IPAConfigInfo ipaConfig{};
 
 		ipaConfig.raw = data->rawActive_;
+		ipaConfig.zoom = !data->rawActive_ && data->canZoom();
 		ipaConfig.mirrored = !!(data->transform_ & Transform::HFlip);
 		ipaConfig.minFrameDuration = data->frameDuration().get<std::micro>();
 		ipaConfig.maxFrameDuration =
@@ -2061,6 +2174,7 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 		return -EBUSY;
 
 	data->rawActive_ = exynosConfig->raw();
+	data->streamSize_ = cfg.size;
 	data->transform_ = exynosConfig->combinedTransform_;
 
 	/*

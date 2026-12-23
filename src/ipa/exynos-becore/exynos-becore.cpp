@@ -117,7 +117,7 @@ protected:
 	std::string logPrefix() const override;
 
 private:
-	void describeZoom(const IPACameraSensorInfo &info, bool raw);
+	void describeZoom(const IPACameraSensorInfo &info, bool available);
 	void prepareCrop(const IPAFrameContext &frameContext, BECoreParams &params);
 	void setControls();
 	void reportParams(ControlList &metadata,
@@ -312,7 +312,7 @@ int IPAExynosBECore::init(const IPASettings &settings,
 	int sensor = describeSensor(sensorInfo, sensorControls);
 	if (sensor)
 		return sensor;
-	describeZoom(sensorInfo, false);
+	describeZoom(sensorInfo, true);
 
 	/*
 	 * Before the algorithms are constructed, because whether autofocus
@@ -398,7 +398,7 @@ int IPAExynosBECore::configure(const IPAConfigInfo &configInfo,
 
 	describeLens(configInfo.lensControls);
 
-	describeZoom(configInfo.sensorInfo, configInfo.raw);
+	describeZoom(configInfo.sensorInfo, configInfo.zoom);
 
 	/*
 	 * The back end's geometry, and the ratio one tuning tree is keyed on.
@@ -486,7 +486,7 @@ void IPAExynosBECore::queueRequest(uint32_t request, const ControlList &controls
 
 	/* A crop outside the image the sensor reads out keeps the part inside */
 	const auto &scalerCrop = controls.get(controls::ScalerCrop);
-	if (scalerCrop) {
+	if (scalerCrop && context_.ctrlMap.count(&controls::ScalerCrop)) {
 		const Rectangle crop =
 			scalerCrop->boundedTo(context_.configuration.zoom.analogCrop);
 
@@ -546,16 +546,16 @@ void IPAExynosBECore::reportParams(ControlList &metadata,
  * Digital zoom, down to an eighth of the image: ScalerCrop is given on the
  * pixel array, inside the part of it the sensor reads out in the mode the
  * camera runs in -- the default one until a configuration names another. A
- * raw stream has no back end to crop, so it offers none.
+ * stream the back end does not crop, or does not make, offers none.
  */
-void IPAExynosBECore::describeZoom(const IPACameraSensorInfo &info, bool raw)
+void IPAExynosBECore::describeZoom(const IPACameraSensorInfo &info, bool available)
 {
 	auto &zoom = context_.configuration.zoom;
 
 	zoom.analogCrop = info.analogCrop;
 	zoom.outputSize = info.outputSize;
 	context_.activeState.zoom.scalerCrop = zoom.analogCrop;
-	if (raw || zoom.analogCrop.isNull()) {
+	if (!available || zoom.analogCrop.isNull()) {
 		context_.ctrlMap.erase(&controls::ScalerCrop);
 		return;
 	}
