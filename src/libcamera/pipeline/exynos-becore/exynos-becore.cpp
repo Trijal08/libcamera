@@ -829,23 +829,35 @@ void ExynosBECoreCameraData::keepControls(const ControlList &controls)
  * The narrowest lens that sees all of a crop. Moving to a narrower lens than
  * the one in use takes a crop a margin inside its view, so a zoom held at a
  * lens's edge does not switch back and forth.
+ *
+ * Only the lenses that fill the stream at the frame rate asked for take part,
+ * when there are any, and else those that fill it. The widest of them has the
+ * crops that none of them sees all of, and shows what it sees.
  */
 ExynosBECoreCameraData *ExynosBECoreCameraData::lensFor(const Rectangle &crop) const
 {
 	if (lenses_.empty() || rawActive_)
 		return active_;
 
+	const utils::Duration limit = minDuration_ * kFrameDurationMargin;
+	const auto fills = [](const ExynosBECoreCameraData *lens) {
+		return lens->usable_ && lens->fillsStream();
+	};
+	const auto keepsRate = [&](const ExynosBECoreCameraData *lens) {
+		return fills(lens) && lens->minFrameDuration(streamSize_) <= limit;
+	};
+	const bool rateKept = std::any_of(lenses_.begin(), lenses_.end(), keepsRate);
+
+	ExynosBECoreCameraData *widest = nullptr;
+
 	for (auto it = lenses_.rbegin(); it != lenses_.rend(); ++it) {
 		ExynosBECoreCameraData *lens = *it;
 		Rectangle field = lens->field_;
 
-		if (!lens->usable_)
+		if (rateKept ? !keepsRate(lens) : !fills(lens))
 			continue;
 
-		/* A lens that cannot keep the rate leaves it to a wider one */
-		if (lens != lenses_.front() &&
-		    lens->minFrameDuration() > minDuration_ * kFrameDurationMargin)
-			continue;
+		widest = lens;
 
 		if (lens != active_) {
 			const int dx = field.width / kLensMargin;
@@ -860,7 +872,7 @@ ExynosBECoreCameraData *ExynosBECoreCameraData::lensFor(const Rectangle &crop) c
 			return lens;
 	}
 
-	return lenses_.front();
+	return widest ? widest : lenses_.front();
 }
 
 /*
