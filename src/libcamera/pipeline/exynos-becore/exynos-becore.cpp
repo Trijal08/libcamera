@@ -262,6 +262,8 @@ public:
 	{
 		return std::max(owner_->minDuration_, mode_->minFrameDuration);
 	}
+	int setSensorFormat(V4L2SubdeviceFormat *format,
+			    Transform transform = Transform::Identity);
 	void setFrameLimits(const ControlList &controls);
 
 	std::vector<SensorMode> modes_;
@@ -1020,6 +1022,31 @@ ExynosBECoreCameraData::modeFor(const Size &size) const
 	return best;
 }
 
+/*
+ * Set the sensor's format, with the blanking that format starts with.
+ *
+ * A sensor keeps the blanking of its last stream if the format doesn't change,
+ * and the exposure control's range goes with it. The IPA takes that range to be
+ * that of the default blanking, the only one it is told.
+ */
+int ExynosBECoreCameraData::setSensorFormat(V4L2SubdeviceFormat *format,
+					    Transform transform)
+{
+	const ControlInfoMap &infoMap = sensor_->controls();
+	const auto vblank = infoMap.find(V4L2_CID_VBLANK);
+
+	if (vblank != infoMap.end()) {
+		ControlList controls(infoMap);
+
+		controls.set(V4L2_CID_VBLANK, vblank->second.def().get<int32_t>());
+		int ret = sensor_->setControls(&controls);
+		if (ret)
+			return ret;
+	}
+
+	return sensor_->setFormat(format, transform);
+}
+
 /* Take the frame duration an application asks for, if this request does */
 void ExynosBECoreCameraData::setFrameLimits(const ControlList &controls)
 {
@@ -1115,7 +1142,7 @@ int ExynosBECoreCameraData::loadIPA()
 	V4L2SubdeviceFormat format = {};
 	format.code = sensorCode();
 	format.size = mode_->size;
-	ret = sensor_->setFormat(&format);
+	ret = setSensorFormat(&format);
 	if (ret)
 		return ret;
 
@@ -1995,7 +2022,7 @@ int PipelineHandlerExynosBECore::configureLens(ExynosBECoreCameraData *data,
 	sensorFormat.size = data->sensorSize();
 
 	/* The flips the configuration settled on, which also decide the mosaic */
-	ret = data->sensor_->setFormat(&sensorFormat, data->transform_);
+	ret = data->setSensorFormat(&sensorFormat, data->transform_);
 	if (ret)
 		return ret;
 
