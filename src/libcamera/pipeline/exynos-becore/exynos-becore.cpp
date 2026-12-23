@@ -517,6 +517,8 @@ private:
 
 	int configureLens(ExynosBECoreCameraData *lens,
 			  const StreamConfiguration &cfg);
+	int openActuators(ExynosBECoreCameraData *owner);
+	void closeActuators(ExynosBECoreCameraData *owner);
 	int startLens(ExynosBECoreCameraData *lens);
 	void stopLens(ExynosBECoreCameraData *lens);
 	void stopWarp(ExynosBECoreCameraData *lens);
@@ -1039,6 +1041,8 @@ int ExynosBECoreCameraData::loadIPA()
 	if (!lensPresent)
 		LOG(ExynosBECore, Debug)
 			<< "No focus lens; this camera is fixed focus";
+	else
+		sensor_->focusLens()->close();
 
 	ret = ipa_->init(IPASettings{ tuningFile, sensor_->model() },
 			 sensorInfo, sensor_->controls(), lensPresent,
@@ -2139,13 +2143,58 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 		owner->active_ = lens;
 	}
 
-	int ret = startLens(owner->active_);
+	int ret = openActuators(owner);
 	if (ret)
 		return ret;
+
+	ret = startLens(owner->active_);
+	if (ret) {
+		closeActuators(owner);
+		return ret;
+	}
 
 	activeCamera_ = camera;
 
 	return 0;
+}
+
+/*
+ * The focus actuators are powered while their devices are open, so they are
+ * open only while the camera streams. All of a camera's are: opening one takes
+ * its driver tens of milliseconds, which a switch between lenses would show.
+ */
+int PipelineHandlerExynosBECore::openActuators(ExynosBECoreCameraData *owner)
+{
+	std::vector<ExynosBECoreCameraData *> lenses = owner->lenses_;
+	if (lenses.empty())
+		lenses.push_back(owner);
+
+	for (ExynosBECoreCameraData *data : lenses) {
+		CameraLens *actuator = data->sensor_->focusLens();
+		if (!actuator)
+			continue;
+
+		int ret = actuator->open();
+		if (ret) {
+			closeActuators(owner);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+void PipelineHandlerExynosBECore::closeActuators(ExynosBECoreCameraData *owner)
+{
+	std::vector<ExynosBECoreCameraData *> lenses = owner->lenses_;
+	if (lenses.empty())
+		lenses.push_back(owner);
+
+	for (ExynosBECoreCameraData *data : lenses) {
+		CameraLens *actuator = data->sensor_->focusLens();
+		if (actuator)
+			actuator->close();
+	}
 }
 
 int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
@@ -2287,6 +2336,7 @@ void PipelineHandlerExynosBECore::stopDevice(Camera *camera)
 	owner->switchTo_ = nullptr;
 
 	stopLens(owner->active_);
+	closeActuators(owner);
 
 	/* Requests held for a switch never reached a device */
 	while (!owner->waiting_.empty()) {
