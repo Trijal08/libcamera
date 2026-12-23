@@ -2349,6 +2349,14 @@ void PipelineHandlerExynosBECore::stopLens(ExynosBECoreCameraData *data)
 {
 	V4L2VideoDevice *dev = data->activeDevice();
 
+	/*
+	 * The IPA first: stopping it delivers the parameters it had already
+	 * computed, and paramsComputed() queues buffers with them. The devices
+	 * have to be there to take those, and to give them back below.
+	 */
+	data->receiver_->setFrameStartEnabled(false);
+	data->ipa_->stop();
+
 	dev->streamOff();
 	stopWarp(data);
 
@@ -2356,8 +2364,6 @@ void PipelineHandlerExynosBECore::stopLens(ExynosBECoreCameraData *data)
 	data->frontParams_->streamOff();
 	if (!data->rawActive_)
 		data->params_->streamOff();
-	data->receiver_->setFrameStartEnabled(false);
-	data->ipa_->stop();
 	data->freeStatsBuffers();
 	data->freeParamsBuffers();
 
