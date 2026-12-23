@@ -105,6 +105,7 @@ namespace {
  * resource sets this -- mali-c55, rkisp1 and simple all do.
  */
 static constexpr unsigned int kMaxQueuedRequests = 8;
+static constexpr unsigned int kSpareParamsBuffers = 2;
 
 /*
  * How fast the GDC warps, in pixels a second: a 1920x1440 frame takes 3.7 ms
@@ -2250,9 +2251,13 @@ int PipelineHandlerExynosBECore::startLens(ExynosBECoreCameraData *data)
 		 * count: what consumes one is a request in flight, and the
 		 * application chooses its own buffer count -- it imports its
 		 * own dma-bufs and may have more of them than this handler
-		 * ever offered.
+		 * ever offered. The spares are for a frame whose image is
+		 * delivered before its parameters are: they come back through
+		 * nodes of their own, and the application may have queued the
+		 * next request by then.
 		 */
-		ret = data->allocateParamsBuffers(kMaxQueuedRequests);
+		ret = data->allocateParamsBuffers(kMaxQueuedRequests +
+						  kSpareParamsBuffers);
 		if (ret) {
 			stopWarp(data);
 			dev->releaseBuffers();
