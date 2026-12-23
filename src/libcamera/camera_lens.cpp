@@ -77,6 +77,32 @@ int CameraLens::init()
 }
 
 /**
+ * \brief Open the lens device after close()
+ *
+ * The device is open once init() returns; this is only needed after close().
+ *
+ * \return 0 on success or a negative error code otherwise
+ */
+int CameraLens::open()
+{
+	return subdev_->open();
+}
+
+/**
+ * \brief Close the lens device
+ *
+ * Lens drivers power the actuator for as long as their device is open, and an
+ * actuator holding a position draws current all the time. A pipeline handler
+ * may close the lens while the camera isn't streaming to save that power. The
+ * controls() remain available, but setFocusPosition() fails until the lens is
+ * opened again with open().
+ */
+void CameraLens::close()
+{
+	subdev_->close();
+}
+
+/**
  * \brief This function sets the focal point of the lens to a specific position.
  * \param[in] position The focal point of the lens
  *
