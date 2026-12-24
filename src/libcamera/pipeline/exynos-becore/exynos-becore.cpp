@@ -442,6 +442,7 @@ public:
 	void placeLenses();
 	void keepControls(const ControlList &controls);
 	Rectangle alignCrop(const Rectangle &crop) const;
+	std::vector<ExynosBECoreCameraData *> lensesInUse() const;
 	ExynosBECoreCameraData *lensFor(const Rectangle &crop) const;
 	Rectangle toSensor(const Rectangle &crop) const
 	{
@@ -833,38 +834,44 @@ void ExynosBECoreCameraData::keepControls(const ControlList &controls)
 }
 
 /*
+ * The lenses a stream may use, widest first: those that fill it at the frame
+ * rate asked for, when there are any, and else those that fill it.
+ */
+std::vector<ExynosBECoreCameraData *> ExynosBECoreCameraData::lensesInUse() const
+{
+	const utils::Duration limit = minDuration_ * kFrameDurationMargin;
+	std::vector<ExynosBECoreCameraData *> filling, fast;
+
+	for (ExynosBECoreCameraData *lens : lenses_) {
+		if (!lens->usable_ || !lens->fillsStream())
+			continue;
+
+		filling.push_back(lens);
+		if (lens->minFrameDuration(streamSize_) <= limit)
+			fast.push_back(lens);
+	}
+
+	return fast.empty() ? filling : fast;
+}
+
+/*
  * The narrowest lens that sees all of a crop. Moving to a narrower lens than
  * the one in use takes a crop a margin inside its view, so a zoom held at a
  * lens's edge does not switch back and forth.
  *
- * Only the lenses that fill the stream at the frame rate asked for take part,
- * when there are any, and else those that fill it. The widest of them has the
- * crops that none of them sees all of, and shows what it sees.
+ * The widest of the lenses in use has the crops that none of them sees all of,
+ * and shows what it sees.
  */
 ExynosBECoreCameraData *ExynosBECoreCameraData::lensFor(const Rectangle &crop) const
 {
 	if (lenses_.empty() || rawActive_)
 		return active_;
 
-	const utils::Duration limit = minDuration_ * kFrameDurationMargin;
-	const auto fills = [](const ExynosBECoreCameraData *lens) {
-		return lens->usable_ && lens->fillsStream();
-	};
-	const auto keepsRate = [&](const ExynosBECoreCameraData *lens) {
-		return fills(lens) && lens->minFrameDuration(streamSize_) <= limit;
-	};
-	const bool rateKept = std::any_of(lenses_.begin(), lenses_.end(), keepsRate);
+	const std::vector<ExynosBECoreCameraData *> lenses = lensesInUse();
 
-	ExynosBECoreCameraData *widest = nullptr;
-
-	for (auto it = lenses_.rbegin(); it != lenses_.rend(); ++it) {
+	for (auto it = lenses.rbegin(); it != lenses.rend(); ++it) {
 		ExynosBECoreCameraData *lens = *it;
 		Rectangle field = lens->field_;
-
-		if (rateKept ? !keepsRate(lens) : !fills(lens))
-			continue;
-
-		widest = lens;
 
 		if (lens != active_) {
 			const int dx = field.width / kLensMargin;
@@ -879,7 +886,7 @@ ExynosBECoreCameraData *ExynosBECoreCameraData::lensFor(const Rectangle &crop) c
 			return lens;
 	}
 
-	return widest ? widest : lenses_.front();
+	return lenses.empty() ? lenses_.front() : lenses.front();
 }
 
 /*
@@ -1220,18 +1227,25 @@ void ExynosBECoreCameraData::updateControls()
 		for (const auto &control : lens->ipaControls_)
 			controls.try_emplace(control.first, control.second);
 
-	/* ScalerCrop spans the widest's view down to what the narrowest reaches */
-	Rectangle smallest = field_;
-	for (const ExynosBECoreCameraData *lens : lenses_) {
+	/*
+	 * ScalerCrop spans the view of the widest lens in use down to what the
+	 * narrowest reaches. The main lens has the default, when it is in use.
+	 */
+	const std::vector<ExynosBECoreCameraData *> lenses = lensesInUse();
+	const Rectangle largest = lenses.empty() ? field_ : lenses.front()->field_;
+	const bool primary = std::find(lenses.begin(), lenses.end(), primary_) != lenses.end();
+	Rectangle smallest = largest;
+	for (const ExynosBECoreCameraData *lens : lenses) {
 		auto crop = lens->ipaControls_.find(&controls::ScalerCrop);
-		if (!lens->usable_ || crop == lens->ipaControls_.end())
+		if (crop == lens->ipaControls_.end())
 			continue;
 
 		smallest = lens->toCamera(crop->second.min().get<Rectangle>());
 	}
 
 	if (active_->canZoom())
-		controls[&controls::ScalerCrop] = ControlInfo(smallest, field_, primary_->field_);
+		controls[&controls::ScalerCrop] = ControlInfo(smallest, largest,
+							     primary ? primary_->field_ : largest);
 	else
 		controls[&controls::ScalerCrop] =
 			ControlInfo(active_->field_, active_->field_, active_->field_);
@@ -2225,6 +2239,9 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 
 	data->rawActive_ = exynosConfig->raw();
 	data->streamSize_ = cfg.size;
+	/* The rate of the last stream is not this one's */
+	data->minDuration_ = kDefaultFrameDuration;
+	data->maxDuration_ = kDefaultFrameDuration;
 	data->transform_ = exynosConfig->combinedTransform_;
 
 	/*
@@ -2307,6 +2324,10 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 
 		owner->setActive(lens);
 	}
+
+	/* The frame rate decides which lenses there are to zoom across */
+	if (!owner->lenses_.empty())
+		owner->updateControls();
 
 	int ret = openActuators(owner);
 	if (ret)
