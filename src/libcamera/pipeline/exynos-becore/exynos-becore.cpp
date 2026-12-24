@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <deque>
 #include <iterator>
@@ -247,11 +248,12 @@ public:
 	const SensorMode *modeFor(const Size &size) const;
 	Size largestMode() const;
 	Size largestStream() const;
+	/* The bounds of the processed streams its own sensor fills */
+	Size lensStream() const { return kWholePictureSize.expandedTo(largestMode()); }
 	/* Whether its sensor has a mode for the owner's stream */
 	bool fillsStream() const
 	{
-		return owner_->streamSize_.width <=
-		       std::max(kWholePictureSize.width, largestMode().width);
+		return owner_->streamSize_.width <= lensStream().width;
 	}
 	/* The back end crops only pictures it makes in one go */
 	bool canZoom() const { return mode_->size.width <= kWholePictureSize.width; }
@@ -420,6 +422,9 @@ public:
 	ExynosBECoreCameraData *primary_ = this;
 	ExynosBECoreCameraData *owner_ = this;
 	ExynosBECoreCameraData *active_ = this;
+	/* The same, for generateConfiguration(), which runs in the application's thread */
+	std::atomic<const ExynosBECoreCameraData *> shown_ = this;
+	void setActive(ExynosBECoreCameraData *lens) { shown_ = active_ = lens; }
 
 	/*
 	 * Its focal length, where its line of sight meets its pixel array, and
@@ -953,11 +958,10 @@ Size ExynosBECoreCameraData::largestMode() const
 /* The bounds of the processed streams that any of the camera's sensors fills */
 Size ExynosBECoreCameraData::largestStream() const
 {
-	Size largest = kWholePictureSize;
+	Size largest = lensStream();
 
-	largest.expandTo(largestMode());
 	for (const ExynosBECoreCameraData *lens : lenses_)
-		largest.expandTo(lens->largestMode());
+		largest.expandTo(lens->lensStream());
 
 	return largest;
 }
@@ -1864,11 +1868,16 @@ CameraConfiguration::Status ExynosBECoreCameraConfiguration::validate()
 	/*
 	 * The node offers what the back end can make of the largest sensor
 	 * there may be, so what these sensors can fill is for here to say.
+	 * Instead of a picture they don't fill they give one of the default
+	 * raster: up to that size the node takes any shape in every mode, while
+	 * just below its limit it depends on the mode the sensor is in by then.
 	 */
 	if (!raw_) {
-		const Size largest = data_->largestStream();
+		Size largest = data_->largestStream();
 
 		if (cfg.size.width > largest.width || cfg.size.height > largest.height) {
+			if (largest == kWholePictureSize)
+				largest = kDefaultOutputSize;
 			cfg.size = largest.boundedToAspectRatio(cfg.size);
 			status = Adjusted;
 		}
@@ -1960,7 +1969,9 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
 	 * be set to. The raw node really does offer one; the processed node
 	 * enumerates the scaler's range, and reporting it is what lets an
 	 * application pick a size instead of being handed one. As much of that
-	 * range as the camera's sensors fill, that is.
+	 * range as the sensor behind the lens in use fills, that is: a larger
+	 * stream is valid if another of the camera's lenses fills it, but moves
+	 * the camera to that lens.
 	 */
 	V4L2VideoDevice *dev = raw ? data->raw_.get() : data->output_.get();
 	std::vector<SizeRange> ranges;
@@ -1976,7 +1987,7 @@ PipelineHandlerExynosBECore::generateConfiguration(Camera *camera,
 		ranges = { SizeRange{ size } };
 
 	if (!raw) {
-		const Size largest = data->largestStream();
+		const Size largest = data->shown_.load()->lensStream();
 
 		for (SizeRange &range : ranges)
 			range.max.boundTo(largest.alignedDownTo(range.hStep,
@@ -2235,7 +2246,7 @@ int PipelineHandlerExynosBECore::configure(Camera *camera,
 	if (!data->lenses_.empty())
 		data->placeLenses();
 
-	data->active_ = data->lensFor(data->zoom_);
+	data->setActive(data->lensFor(data->zoom_));
 
 	int ret = configureLens(data->active_, cfg);
 	if (ret)
@@ -2294,7 +2305,7 @@ int PipelineHandlerExynosBECore::start(Camera *camera,
 		if (ret)
 			return ret;
 
-		owner->active_ = lens;
+		owner->setActive(lens);
 	}
 
 	int ret = openActuators(owner);
@@ -2656,7 +2667,7 @@ void PipelineHandlerExynosBECore::switchLens(ExynosBECoreCameraData *owner)
 	}
 
 	owner->switchTo_ = nullptr;
-	owner->active_ = to;
+	owner->setActive(to);
 
 	if (ret) {
 		while (!owner->waiting_.empty()) {
