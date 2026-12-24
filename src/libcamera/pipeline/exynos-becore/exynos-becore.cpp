@@ -121,7 +121,7 @@ static constexpr utils::Duration kDefaultFrameDuration = 1.0s / 30;
 /* A mode counts as fast enough for a duration it misses by this little */
 static constexpr double kFrameDurationMargin = 1.02;
 
-/* How far inside a narrower lens's view a crop must be to move to it: 1/32 */
+/* How far outside a lens's view a crop may be before the lens is left: 1/32 */
 static constexpr int kLensMargin = 32;
 
 /* The largest picture the back end makes in one go: wider ones it makes in halves */
@@ -792,7 +792,7 @@ void ExynosBECoreCameraData::placeLenses()
 /*
  * Move a crop towards the line of sight of each narrower lens as it shrinks
  * towards that lens's view: none of the way at twice the view's width, and
- * all of it by the width the lens takes over at. A lens's view is rarely
+ * all of it by the width of that view. A lens's view is rarely
  * centred in the widest's -- a telephoto's is a tilt away -- and a crop that
  * stayed put would fit it only far past where its view is narrow enough, and
  * then jump. Moved while it zooms, the view drifts instead; the crop applied
@@ -809,7 +809,7 @@ Rectangle ExynosBECoreCameraData::alignCrop(const Rectangle &crop) const
 
 		const Rectangle &field = lens->field_;
 		const double start = 2.0 * field.width;
-		const double end = field.width * (1.0 - 2.0 / kLensMargin);
+		const double end = field.width;
 		const double t = std::clamp((start - crop.width) / (start - end), 0.0, 1.0);
 		const Point to = field.center();
 
@@ -855,9 +855,9 @@ std::vector<ExynosBECoreCameraData *> ExynosBECoreCameraData::lensesInUse() cons
 }
 
 /*
- * The narrowest lens that sees all of a crop. Moving to a narrower lens than
- * the one in use takes a crop a margin inside its view, so a zoom held at a
- * lens's edge does not switch back and forth.
+ * The narrowest lens that sees all of a crop. A lens takes over as soon as the
+ * crop is no larger than its view, and is left only for one a margin larger, so
+ * a zoom held at a lens's edge does not switch back and forth.
  *
  * The widest of the lenses in use has the crops that none of them sees all of,
  * and shows what it sees.
@@ -871,18 +871,17 @@ ExynosBECoreCameraData *ExynosBECoreCameraData::lensFor(const Rectangle &crop) c
 
 	for (auto it = lenses.rbegin(); it != lenses.rend(); ++it) {
 		ExynosBECoreCameraData *lens = *it;
-		Rectangle field = lens->field_;
+		const Rectangle &field = lens->field_;
+		const int dx = field.width / kLensMargin;
+		const int dy = field.height / kLensMargin;
+		const Rectangle reach(field.x - dx, field.y - dy,
+				      field.width + 2 * dx, field.height + 2 * dy);
 
-		if (lens != active_) {
-			const int dx = field.width / kLensMargin;
-			const int dy = field.height / kLensMargin;
+		if (lens != active_ &&
+		    (crop.width > field.width || crop.height > field.height))
+			continue;
 
-			field = Rectangle(field.x + dx, field.y + dy,
-					  field.width - 2 * dx,
-					  field.height - 2 * dy);
-		}
-
-		if (crop.enclosedIn(field) == crop)
+		if (crop.enclosedIn(reach) == crop)
 			return lens;
 	}
 
